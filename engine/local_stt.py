@@ -288,7 +288,14 @@ class LocalSpeechEngine:
             import win32com.client
 
             pythoncom.CoInitialize()
-        except Exception:
+        except Exception as exc:
+            # Do not silently hide COM setup failures: the local recognizer is
+            # optional on Windows images without a SAPI recognition engine, and
+            # this diagnostic explains why cloud STT fallback is being selected.
+            print(
+                "[Jarvis-LocalSTT] COM STA initialization unavailable; "
+                f"using cloud STT fallback: {type(exc).__name__}: {exc}"
+            )
             self._available = False
             ready_evt.set()
             return
