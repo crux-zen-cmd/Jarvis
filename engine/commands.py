@@ -14,9 +14,12 @@ import pyjokes
 import random
 import re
 import threading
+import time
 
 from .speech import speak as _speech_speak, speak_async
 speak = _speech_speak
+
+from .perf import perf_monitor
 
 from .brain import get_ai_response, switch_ai_provider, get_available_ais
 from .memory import memory
@@ -208,6 +211,14 @@ def _is_action_engine_command(cmd: str) -> bool:
     if any(clean.startswith(tr) for tr in email_triggers) or (clean.startswith("send ") and " to " in clean and any(w in clean for w in ["resume", "report", "file", "assignment"])):
         return True
 
+    # Contextual browser follow-ups: "open the second result" / "search for ..." with browser active
+    if re.search(r"\b(?:first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|\d+)\s+(?:result|link|item|option)\b|\b(?:result|link)\s+(?:#|number\s+)?\d+\b", clean):
+        return True
+    if getattr(conversation_manager, "last_browser", None) and (
+        clean.startswith("search for ") or clean.startswith("search ") or clean.startswith("google ")
+    ):
+        return True
+
     # Computer Automation triggers (multi-step or UI-automated)
     if clean in ("observe screen", "inspect screen"):
         return True
@@ -228,10 +239,48 @@ def process_command(command: str) -> bool:
     if command is None:
         return True
 
+    t_start = time.perf_counter()
+    perf_monitor.increment("total_commands")
     activity_tracker.start_task(command)
+    try:
+        return _process_command_impl(command, t_start)
+    finally:
+        perf_monitor.record("total_command_ms", (time.perf_counter() - t_start) * 1000.0)
+
+
+def _process_command_impl(command: str, t_start: float) -> bool:
     cmd = command.lower().strip()
+    for _wake_prefix in (
+        "hey jarvis, ", "hey jarvis ", "ok jarvis, ", "ok jarvis ",
+        "okay jarvis, ", "okay jarvis ", "jarvis, ", "jarvis ",
+    ):
+        if cmd.startswith(_wake_prefix):
+            cmd = cmd[len(_wake_prefix):].strip()
+            break
     # Apply dynamically learned rules & phonetic corrections
     cmd = learning_engine.apply_learned_transforms(cmd)
+
+    # Speech interruption & Performance telemetry voice commands
+    if cmd in ("stop speaking", "be quiet", "quiet", "mute speech", "cancel speech"):
+        neural_tts.interrupt()
+        return True
+
+    if any(p in cmd for p in ("performance stats", "performance report", "latency stats", "show performance", "benchmark stats")):
+        report = perf_monitor.format_report()
+        print(f"\n{report}\n")
+        snap = perf_monitor.get_summary()
+        stt = snap["metrics"].get("stt_ms")
+        tot = snap["metrics"].get("total_command_ms")
+        res = snap["resources"]
+        parts = [f"RAM {res['ram_mb']:.0f} megabytes, CPU {res['cpu_percent']:.0f} percent"]
+        if stt:
+            parts.append(f"median STT {stt['p50_ms']:.0f} milliseconds")
+        if tot:
+            parts.append(f"median command {tot['p50_ms']:.0f} milliseconds")
+        spoken = "Performance summary sir: " + ", ".join(parts) + "."
+        _fast_speak(spoken)
+        _record_turn(command, spoken, provider="system")
+        return True
 
     # ── Phonetic & Speech-to-Text Normalizations ──────────────────────────
     cmd = re.sub(r"\b(?:dish key|disk key|deep drive|dish d|day drive)\b", "d drive", cmd)
@@ -642,11 +691,18 @@ def process_command(command: str) -> bool:
         activity_tracker.emit("ROUTER", f"Resolving local app/folder for '{target}'...", "running")
 
         # 1. Instant O(1) lookup across indexed Windows apps, Start Menu, Registry, & Desktop
+        t_app = time.perf_counter()
         resolved = local_app_index.resolve_app(target)
         if resolved:
             friendly, launch_target = resolved
             activity_tracker.emit("APP", f"Launching {friendly}...", "running")
             if local_app_index.launch_target(launch_target):
+                perf_monitor.record("app_launch_ms", (time.perf_counter() - t_app) * 1000.0)
+                perf_monitor.increment("local_routed")
+                for b in ("chrome", "edge", "brave", "firefox"):
+                    if b in friendly.lower() or b in target.lower():
+                        conversation_manager.last_browser = b
+                        break
                 activity_tracker.finish_task(f"Opened {friendly}", success=True)
                 _fast_speak(f"Opening {friendly}, sir.")
                 memory.add_turn(user_message=command, assistant_full=f"Opening {friendly}", summary=f"Opened {friendly}", provider="system")
@@ -681,7 +737,6 @@ def process_command(command: str) -> bool:
         _fast_speak(f"Trying to open {target} via Start menu sir.")
         try:
             import pyautogui
-            import time
 
             pyautogui.press("win")
             time.sleep(0.6)
@@ -789,7 +844,6 @@ def process_command(command: str) -> bool:
         )
         try:
             import pyautogui
-            import time
 
             # Open start menu and search WhatsApp
             pyautogui.press("win")
@@ -1504,7 +1558,6 @@ def process_command(command: str) -> bool:
             try:
                 # Open WhatsApp
                 import pyautogui
-                import time
 
                 # Open start menu and search WhatsApp
                 pyautogui.press("win")
@@ -1757,8 +1810,11 @@ def process_command(command: str) -> bool:
 
     # ── AI Brain Fallback ─────────────────────────────────────────────────
     activity_tracker.emit("AI", "Querying AI brain + conversation memory...", "running")
+    perf_monitor.increment("ai_routed")
+    t_ai = time.perf_counter()
     speak("Thinking...")
     summary, full_response = get_ai_response(cmd)
+    perf_monitor.record("ai_response_ms", (time.perf_counter() - t_ai) * 1000.0)
 
     # Print the full response to console/GUI for reading
     print(f"\n[JARVIS DEEP RESPONSE]\n{full_response}\n")

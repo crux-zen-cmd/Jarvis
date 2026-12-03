@@ -67,11 +67,15 @@ _ambient_calibrated = False
 
 def reset_audio_devices() -> None:
     """Reset cached microphone and TTS devices so newly reconnected devices are detected after sleep/wake."""
-    global _working_mic_index, _mic_probed, _ambient_calibrated, _engine
+    global _working_mic_index, _mic_probed, _ambient_calibrated
     _working_mic_index = None
     _mic_probed = False
     _ambient_calibrated = False
-    _engine = None
+    try:
+        from .mic import SoundDeviceMicrophone
+        SoundDeviceMicrophone.invalidate_device_cache()
+    except Exception:
+        pass
     print("[Jarvis-Mic] Audio devices cache reset.")
 
 
@@ -238,10 +242,14 @@ def _listen_streaming_vad(timeout: int = 8, phrase_time_limit: int = 25) -> sr.A
 def _recognize_hybrid(audio: sr.AudioData) -> str | None:
     """
     Two-stage hybrid speech recognition:
-    1) Local Offline Windows SAPI In-Proc Grammar (~20-50 ms, ZERO API latency)
-    2) Parallel Cloud STT race (en-IN & en-US concurrently) ONLY if Stage 1 did not match
+    1) Local Offline Windows SAPI In-Proc Grammar (~3-7 ms warm, ZERO API latency)
+    2) Concurrent Cloud STT First-Valid-Winner Race (Sarvam saaras:v4, Google en-IN, Google en-US)
+       with provider-specific timeouts and non-blocking cancellation of slower requests.
     """
+    import queue
     import time
+    from .perf import perf_monitor
+
     t0 = time.perf_counter()
 
     # ── Stage 1: Local Offline Command Grammar ──────────────────────────────
@@ -250,16 +258,15 @@ def _recognize_hybrid(audio: sr.AudioData) -> str | None:
         pcm_16k = audio.get_raw_data(convert_rate=16000, convert_width=2)
         local_match = local_stt.recognize_local_command(pcm_16k, sample_rate=16000)
         if local_match:
-            ms = (time.perf_counter() - t0) * 1000
-            print(f"[You]    {local_match}  [LOCAL STT: {ms:.0f} ms]")
+            ms = (time.perf_counter() - t0) * 1000.0
+            perf_monitor.record("stt_ms", ms)
+            print(f"[You]    {local_match}  [LOCAL STT: {ms:.1f} ms]")
             return local_match
     except Exception:
         pass
 
-    # ── Stage 2: Parallel Cloud STT Fallback (Sarvam saaras:v4 + Google race) ─
+    # ── Stage 2: Concurrent Cloud STT First-Acceptable-Result Race ──────────
     print("[Jarvis] Recognising ...")
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-
     sarvam_client = None
     try:
         from .sarvam import sarvam_client as _sc
@@ -268,47 +275,78 @@ def _recognize_hybrid(audio: sr.AudioData) -> str | None:
     except Exception:
         sarvam_client = None
 
-    def _call_sarvam() -> str | None:
-        if not sarvam_client:
-            return None
+    result_q: queue.Queue = queue.Queue()
+    cancel_evt = threading.Event()
+    active_count = 0
+
+    def _emit(provider: str, text: str | None) -> None:
+        clean = text.lower().strip() if text and text.strip() else None
+        if clean and not cancel_evt.is_set():
+            result_q.put(("ok", provider, clean))
+        else:
+            result_q.put(("done", provider, None))
+
+    def _run_sarvam() -> None:
+        if cancel_evt.is_set() or not sarvam_client:
+            _emit("sarvam", None)
+            return
         try:
             wav_bytes = audio.get_wav_data(convert_rate=16000, convert_width=2)
-            txt = sarvam_client.transcribe_wav_bytes(wav_bytes, language_code="en-IN")
-            return txt.lower().strip() if txt and txt.strip() else None
+            txt = sarvam_client.transcribe_wav_bytes(wav_bytes, language_code="en-IN", timeout=3.5)
+            _emit("sarvam", txt)
         except Exception:
-            return None
+            _emit("sarvam", None)
 
-    def _call_google(lang: str) -> str | None:
+    def _run_google(lang: str) -> None:
+        if cancel_evt.is_set():
+            _emit(f"google-{lang}", None)
+            return
         try:
-            q = _recognizer.recognize_google(audio, language=lang)
-            return q.lower().strip() if q and q.strip() else None
+            rec = sr.Recognizer()
+            rec.operation_timeout = 4.0
+            q_txt = rec.recognize_google(audio, language=lang)
+            _emit(f"google-{lang}", q_txt)
         except sr.UnknownValueError:
-            return None
+            _emit(f"google-{lang}", None)
         except sr.RequestError as exc:
             print(f"[Jarvis] Speech API network error ({lang}): {exc}")
-            return None
+            _emit(f"google-{lang}", None)
         except Exception:
-            return None
+            _emit(f"google-{lang}", None)
 
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        sarvam_fut = pool.submit(_call_sarvam) if sarvam_client else None
-        google_futs = [pool.submit(_call_google, "en-IN"), pool.submit(_call_google, "en-US")]
+    tasks: list[threading.Thread] = []
+    if sarvam_client:
+        tasks.append(threading.Thread(target=_run_sarvam, daemon=True, name="STT-Sarvam"))
+    tasks.append(threading.Thread(target=_run_google, args=("en-IN",), daemon=True, name="STT-Google-IN"))
+    tasks.append(threading.Thread(target=_run_google, args=("en-US",), daemon=True, name="STT-Google-US"))
 
-        # Prefer Sarvam saaras:v4 when available (higher accuracy on Indian accents & names)
-        if sarvam_fut is not None:
-            s_res = sarvam_fut.result()
-            if s_res:
-                ms = (time.perf_counter() - t0) * 1000
-                print(f"[You]    {s_res}  [SARVAM STT: {ms:.0f} ms]")
-                return s_res
+    active_count = len(tasks)
+    for t in tasks:
+        t.start()
 
-        for fut in as_completed(google_futs):
-            res = fut.result()
-            if res:
-                ms = (time.perf_counter() - t0) * 1000
-                print(f"[You]    {res}  [CLOUD STT: {ms:.0f} ms]")
-                return res
+    finished = 0
+    overall_deadline = time.perf_counter() + 4.5
+    while finished < active_count:
+        remaining = overall_deadline - time.perf_counter()
+        if remaining <= 0:
+            break
+        try:
+            kind, provider, text = result_q.get(timeout=remaining)
+            finished += 1
+            if kind == "ok" and text:
+                cancel_evt.set()
+                ms = (time.perf_counter() - t0) * 1000.0
+                perf_monitor.record("stt_ms", ms)
+                tag = "SARVAM STT" if provider == "sarvam" else f"CLOUD STT ({provider})"
+                print(f"[You]    {text}  [{tag}: {ms:.0f} ms]")
+                return text
+        except queue.Empty:
+            break
 
+    cancel_evt.set()
+    ms = (time.perf_counter() - t0) * 1000.0
+    perf_monitor.record("stt_ms", ms)
+    perf_monitor.increment("stt_failures")
     print("[Jarvis-Mic] Could not recognise speech in any language")
     return None
 
@@ -316,9 +354,21 @@ def _recognize_hybrid(audio: sr.AudioData) -> str | None:
 def listen(timeout: int = 8, phrase_time_limit: int = 25) -> str | None:
     """
     Listen through the default microphone and return recognised text.
-    Uses Streaming Ring-Buffer VAD + Stage-1 Local STT + Parallel Cloud STT.
+    Uses Streaming Ring-Buffer VAD + Stage-1 Local STT + Concurrent Cloud STT Race.
     Returns ``None`` when nothing could be understood or on error.
     """
+    import time
+    from .perf import perf_monitor
+
+    t_cap = time.perf_counter()
+    # Interrupt any residual Jarvis speech cleanly right before capturing user voice
+    try:
+        from .neural_tts import neural_tts
+        if neural_tts.is_speaking:
+            neural_tts.interrupt()
+    except Exception:
+        pass
+
     # Primary: Frame-level DSP Streaming VAD (fastest + pre-roll ring buffer)
     audio = _listen_streaming_vad(timeout=timeout, phrase_time_limit=phrase_time_limit)
 
@@ -339,6 +389,8 @@ def listen(timeout: int = 8, phrase_time_limit: int = 25) -> str | None:
         except Exception as e:
             print(f"[Jarvis-Mic] Primary mic failed: {e}")
             audio = _listen_with_sounddevice(timeout=timeout, phrase_time_limit=phrase_time_limit)
+
+    perf_monitor.record("voice_capture_ms", (time.perf_counter() - t_cap) * 1000.0)
 
     if audio is None:
         return None

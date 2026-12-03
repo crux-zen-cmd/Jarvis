@@ -1103,6 +1103,35 @@ class QueryKnowledgeBaseTool(Tool):
             return ActionResult(success=False, error=f"RAG query failed: {e}")
 
 
+class OpenResultTool(Tool):
+    """Opens the N-th search result link from the active browser search observation."""
+
+    def __init__(self):
+        super().__init__(
+            name="open_result",
+            description="Open the N-th result from the active browser search results.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "index": {"type": "integer", "description": "1-based result index (e.g. 2 for second result)"},
+                },
+                "required": ["index"],
+            },
+            risk_level=RiskLevel.LOW,
+        )
+
+    def execute(self, index: int = 1, **kwargs) -> ActionResult:
+        from ..browser import get_browser_agent
+        agent = get_browser_agent()
+        ok, msg = agent.tools.click_nth_result(index=index)
+        return ActionResult(
+            success=ok,
+            output=msg,
+            verified=ok,
+            metadata={"index": index, "url": agent.tools.current_url},
+        )
+
+
 # ── Action Registry ──────────────────────────────────────────────────────────
 
 class ActionRegistry:
@@ -1121,6 +1150,7 @@ class ActionRegistry:
             CloseApplicationTool(),
             OpenUrlTool(),
             SearchWebTool(),
+            OpenResultTool(),
             FindContactTool(),
             OpenChatTool(),
             PrepareMessageTool(),

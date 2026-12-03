@@ -67,6 +67,8 @@ class ConversationManager:
         self.pending_plan: Optional[ActionPlan] = None
         self.ambiguous_matches: list[str] = []
         self.last_recipient: Optional[str] = None
+        self.last_browser: Optional[str] = None
+        self.last_search_query: Optional[str] = None
 
     def reset(self):
         """Reset conversation state to IDLE."""
@@ -124,8 +126,25 @@ class ConversationManager:
         from ..activity import activity_tracker
 
         activity_tracker.emit("PLAN", f"Parsing intent for: {user_text}", "running")
-        plan = self.planner.plan(user_text, context={"last_recipient": self.last_recipient})
+        plan = self.planner.plan(
+            user_text,
+            context={
+                "last_recipient": self.last_recipient,
+                "last_browser": self.last_browser,
+                "last_search_query": self.last_search_query,
+            },
+        )
         ActionLogger.log_plan(plan)
+
+        if plan.intent == "open_application" and plan.application:
+            low_app = plan.application.lower()
+            for b in ("chrome", "edge", "brave", "firefox"):
+                if b in low_app:
+                    self.last_browser = b
+                    break
+        elif plan.intent == "web_search":
+            self.last_browser = plan.platform or self.last_browser or "chrome"
+            self.last_search_query = plan.query
 
         # Resolve pronoun recipient from recent memory if planner still needs a contact
         if plan.intent == "send_message" and not plan.recipient:

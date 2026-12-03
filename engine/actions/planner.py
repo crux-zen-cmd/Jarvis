@@ -91,9 +91,14 @@ class ActionPlanner:
             return browser_plan
 
         # 6. Check WEB SEARCH (Chrome / Edge / Google / generic search)
-        search_plan = self._parse_web_search(cmd, raw)
+        search_plan = self._parse_web_search(cmd, raw, context=context)
         if search_plan:
             return search_plan
+
+        # 6b. Check OPEN N-TH BROWSER SEARCH RESULT ("open the second result")
+        result_plan = self._parse_open_result(cmd, raw)
+        if result_plan:
+            return result_plan
 
         # 7. Check CLOSE APPLICATION
         close_plan = self._parse_close_app(cmd, raw)
@@ -547,7 +552,7 @@ class ActionPlanner:
             metadata={"incomplete": body is None or recipient is None},
         )
 
-    def _parse_web_search(self, cmd: str, raw: str) -> Optional[ActionPlan]:
+    def _parse_web_search(self, cmd: str, raw: str, context: Optional[dict[str, Any]] = None) -> Optional[ActionPlan]:
         """
         Matches web searches like:
         - "open chrome and search for hackathons in pune"
@@ -557,7 +562,7 @@ class ActionPlanner:
         - "search youtube for python tutorials"
         """
         query = None
-        browser = "chrome"
+        browser = (context or {}).get("last_browser") or "chrome"
 
         # Detect browser from command
         if "brave" in cmd:
@@ -661,6 +666,58 @@ class ActionPlanner:
             platform=browser,
             query=query,
             requires_confirmation=False,  # LOW RISK action
+            raw_command=raw,
+            steps=steps,
+        )
+
+    def _parse_open_result(self, cmd: str, raw: str) -> Optional[ActionPlan]:
+        """
+        Matches contextual browser search-result selection:
+        - "open the first result"
+        - "open the second result"
+        - "open third link"
+        - "open result 2"
+        """
+        ordinals = {
+            "first": 1, "1st": 1, "one": 1,
+            "second": 2, "2nd": 2, "two": 2,
+            "third": 3, "3rd": 3, "three": 3,
+            "fourth": 4, "4th": 4, "four": 4,
+            "fifth": 5, "5th": 5, "five": 5,
+            "sixth": 6, "6th": 6,
+            "seventh": 7, "7th": 7,
+            "eighth": 8, "8th": 8,
+            "ninth": 9, "9th": 9,
+            "tenth": 10, "10th": 10,
+        }
+        m = re.search(
+            r"\b(?:open|click|select|choose)\s+(?:the\s+)?(first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|sixth|6th|seventh|7th|eighth|8th|ninth|9th|tenth|10th|\d+)\s+(?:result|link|item|option)\b"
+            r"|\b(?:open|click|select)\s+(?:result|link)\s+(?:#|number\s+)?(\d+|first|second|third|fourth|fifth)\b",
+            cmd,
+        )
+        if not m:
+            return None
+        tok = (m.group(1) or m.group(2) or "1").lower().strip()
+        idx = ordinals.get(tok)
+        if idx is None:
+            try:
+                idx = max(1, int(tok))
+            except ValueError:
+                idx = 1
+
+        steps = [
+            ActionStep(
+                tool_name="open_result",
+                parameters={"index": idx},
+                description=f"Opening result #{idx}",
+                risk_level=RiskLevel.LOW,
+            )
+        ]
+        return ActionPlan(
+            intent="browser_result",
+            platform="chrome",
+            query=str(idx),
+            requires_confirmation=False,
             raw_command=raw,
             steps=steps,
         )
