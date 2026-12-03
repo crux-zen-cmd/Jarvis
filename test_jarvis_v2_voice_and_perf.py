@@ -65,7 +65,22 @@ class TestJarvisV2WakeWordAndMic(unittest.TestCase):
         self.assertFalse(det.process_pcm_utterance(silent_pcm))
         self.assertFalse(det.process_pcm_utterance(too_short_pcm))
 
-    def test_03_mic_cache_and_failure_handling(self):
+    def test_03_pause_from_wake_worker_does_not_wait_for_its_own_stream(self):
+        from engine.wakeword import WakeWordDetector
+
+        det = WakeWordDetector()
+        det._worker_thread = threading.current_thread()
+        det._stream_released_event.clear()
+
+        started = time.perf_counter()
+        det.pause()
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+
+        # The current worker can only release its stream after pause() returns.
+        self.assertLess(elapsed_ms, 50.0)
+        self.assertTrue(det._is_paused)
+
+    def test_04_mic_cache_and_failure_handling(self):
         from engine.mic import SoundDeviceMicrophone, get_microphone
 
         SoundDeviceMicrophone.invalidate_device_cache()
@@ -87,7 +102,7 @@ class TestJarvisV2WakeWordAndMic(unittest.TestCase):
 class TestJarvisV2STTRaceAndLocalSAPI(unittest.TestCase):
     """Concurrent STT winner selection, failure fallback, and local SAPI reuse & thread safety."""
 
-    def test_04_parallel_stt_fast_google_beats_slow_sarvam(self):
+    def test_05_parallel_stt_fast_google_beats_slow_sarvam(self):
         from engine.speech import _recognize_hybrid
 
         # Build dummy 0.5s AudioData
@@ -120,7 +135,7 @@ class TestJarvisV2STTRaceAndLocalSAPI(unittest.TestCase):
         # Must NOT block 2000ms waiting for Sarvam when Google finished in ~30ms!
         self.assertLess(elapsed_ms, 600.0)
 
-    def test_05_parallel_stt_all_cloud_fail_gracefully(self):
+    def test_06_parallel_stt_all_cloud_fail_gracefully(self):
         from engine.speech import _recognize_hybrid
         from engine.perf import perf_monitor
 
@@ -141,7 +156,7 @@ class TestJarvisV2STTRaceAndLocalSAPI(unittest.TestCase):
         after_fail = perf_monitor.get_summary()["counters"].get("stt_failures", 0)
         self.assertEqual(after_fail, before_fail + 1)
 
-    def test_06_persistent_local_sapi_thread_safety_and_cleanup(self):
+    def test_07_persistent_local_sapi_thread_safety_and_cleanup(self):
         from engine.local_stt import LocalSpeechEngine
 
         eng = LocalSpeechEngine()
@@ -173,7 +188,7 @@ class TestJarvisV2STTRaceAndLocalSAPI(unittest.TestCase):
 class TestJarvisV2TTSQueueAndInterruption(unittest.TestCase):
     """Unified TTS FIFO queue, zero overlap, offline ack, and interruption."""
 
-    def test_07_tts_queue_fifo_and_interruption(self):
+    def test_08_tts_queue_fifo_and_interruption(self):
         from engine.neural_tts import NeuralTTS
 
         tmp_cache = tempfile.mkdtemp()
@@ -217,7 +232,7 @@ class TestJarvisV2RoutingContextAndPerf(unittest.TestCase):
         conversation_manager.config.dry_run = True
 
     @patch("engine.commands.speak")
-    def test_08_contextual_chrome_search_and_second_result(self, mock_speak):
+    def test_09_contextual_chrome_search_and_second_result(self, mock_speak):
         from engine.commands import process_command, conversation_manager
         from engine.browser import get_browser_agent
         from engine.browser.dom import DOMParser
@@ -257,7 +272,7 @@ class TestJarvisV2RoutingContextAndPerf(unittest.TestCase):
             self.assertTrue(process_command("Open the second result."))
             mock_nav.assert_called_with("https://fast.ai/ml")
 
-    def test_09_performance_monitor_p50_p95_avg(self):
+    def test_10_performance_monitor_p50_p95_avg(self):
         from engine.perf import PerformanceMonitor
 
         pm = PerformanceMonitor()
