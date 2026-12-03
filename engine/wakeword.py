@@ -117,6 +117,9 @@ class WakeWordDetector:
             # Primary lightweight single-stream sounddevice worker
             if importlib.util.find_spec("sounddevice") is not None:
                 try:
+                    # Import here as well as checking the module spec: native audio
+                    # dependencies can be present but fail to load at runtime.
+                    import sounddevice  # noqa: F401
                     # Resolve best input device once into cache
                     if mic_index is None:
                         SoundDeviceMicrophone._get_best_input_device()
@@ -164,8 +167,15 @@ class WakeWordDetector:
                     pass
                 self._stop_listening_fn = None
 
-        # Wait briefly (up to 150ms) for sounddevice stream close so mic has zero contention
-        if self._worker_thread and self._worker_thread.is_alive():
+        # The wake worker itself closes its stream immediately after this callback
+        # returns. Waiting here from that same worker would add the full timeout to
+        # every successful wake activation without releasing the stream any sooner.
+        worker = self._worker_thread
+        if (
+            worker
+            and worker.is_alive()
+            and threading.current_thread() is not worker
+        ):
             self._stream_released_event.wait(timeout=0.15)
 
     def resume(self):
