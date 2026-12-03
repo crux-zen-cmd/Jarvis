@@ -1,0 +1,34 @@
+{
+  "version": "1.0",
+  "system_access_enabled": true,
+  "desktop_automation_enabled": true,
+  "whatsapp_automation_enabled": true,
+  "file_system_access_enabled": true,
+  "browser_automation_enabled": true,
+  "screen_vision_enabled": true,
+  "shell_commands_enabled": true,
+  "automation_backend": "native",
+  "dry_run": false,
+  "allowed_drives": ["C", "D", "E"],
+  "confirmation_policy": "always_for_high_risk",
+  "trusted_actions": {
+    "whatsapp_send": false,
+    "email_send": false,
+    "delete_file": false,
+    "open_application": true,
+    "open_folder": true,
+    "type_text": true,
+    "press_key": true,
+    "browser_navigate": true,
+    "search_files": true,
+    "read_screen": true
+  },
+  "integrated_tools": [
+    "send_whatsapp_message_tool",
+    "open_desktop_target_tool",
+    "execute_desktop_action_tool",
+    "search_local_files_tool",
+    "read_screen_tool",
+    "type_or_hotkey_tool"
+  ]
+}

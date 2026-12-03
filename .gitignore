@@ -15,12 +15,19 @@ venv/
 .venv/
 ENV/
 
-# Temporary / Log files
+# Temporary / Log / Runtime Data files
 *.log
+*.db
+*.db-wal
+*.db-shm
+*.wav
+@AutomationLog.txt
+data/
 run_err.log
 output.log
 crash.log
 debug_run.bat
+.pytest_cache/
 
 # IDE
 .vscode/

@@ -39,7 +39,7 @@ class JarvisGUI:
     RING_COLORS = ["#00e5ff", "#7b2fff", "#ff00c8", "#00ff88"]
 
     WIDTH = 1000
-    HEIGHT = 750
+    HEIGHT = 780
 
     def __init__(self, on_start_callback=None, on_stop_callback=None):
         self.on_start = on_start_callback
@@ -57,6 +57,20 @@ class JarvisGUI:
         self._particles = []
         for _ in range(60):
             self._particles.append(self._new_particle())
+
+        # Attach process and thread to interactive desktop if running on Windows
+        try:
+            import ctypes, sys
+            if sys.platform == "win32":
+                u32 = ctypes.windll.user32
+                hwinsta = u32.OpenWindowStationW("WinSta0", False, 0x37F)
+                if hwinsta:
+                    u32.SetProcessWindowStation(hwinsta)
+                hdesk = u32.OpenDesktopW("Default", 0, False, 0x1FF)
+                if hdesk:
+                    u32.SetThreadDesktop(hdesk)
+        except Exception:
+            pass
 
         # ── Root Window ───────────────────────────────────────────────────
         self.root = tk.Tk()
@@ -93,7 +107,7 @@ class JarvisGUI:
     def _new_particle():
         return {
             "x": random.randint(0, 1000),
-            "y": random.randint(0, 340),
+            "y": random.randint(0, 240),
             "vx": random.uniform(-0.3, 0.3),
             "vy": random.uniform(-0.5, -0.05),
             "r": random.uniform(1, 2.5),
@@ -177,14 +191,14 @@ class JarvisGUI:
         self.canvas = tk.Canvas(
             self.root,
             width=self.WIDTH,
-            height=340,
+            height=240,
             bg=self.BG,
             highlightthickness=0,
         )
-        self.canvas.pack(pady=(5, 0))
+        self.canvas.pack(pady=(2, 0))
 
         self._cx = self.WIDTH // 2
-        self._cy = 170
+        self._cy = 120
 
         # ── Status + Command area ─────────────────────────────────────────
         info_frame = tk.Frame(self.root, bg=self.BG)
@@ -200,7 +214,7 @@ class JarvisGUI:
         self.status_dot.pack(side="left", padx=(0, 8), pady=4)
         self._dot_id = self.status_dot.create_oval(1, 1, 9, 9, fill=self.TEXT_MUTED, outline="")
 
-        self.status_var = tk.StringVar(value="SYSTEM READY — AWAITING ACTIVATION")
+        self.status_var = tk.StringVar(value="SYSTEM READY — SAY 'JARVIS' TO ACTIVATE")
         self.status_label = tk.Label(
             status_row,
             textvariable=self.status_var,
@@ -230,9 +244,64 @@ class JarvisGUI:
         for x in range(0, self.WIDTH - 120, 3):
             sep.create_line(x, 0, x + 1, 0, fill=self.ACCENT_DIM)
 
+        # ── Live Background Activity Panel (ChatGPT / Antigravity style) ───
+        activity_outer = tk.Frame(self.root, bg=self.ACCENT_DIM, padx=1, pady=1)
+        activity_outer.pack(fill="x", padx=60, pady=(8, 0))
+
+        activity_inner = tk.Frame(activity_outer, bg="#040a14")
+        activity_inner.pack(fill="both", expand=True)
+
+        act_header = tk.Frame(activity_inner, bg="#040a14")
+        act_header.pack(fill="x", padx=10, pady=(4, 0))
+
+        tk.Label(
+            act_header,
+            text="◈ BACKGROUND THINKING & TOOL ACTIVITY",
+            font=("Consolas", 9, "bold"),
+            fg=self.ACCENT2,
+            bg="#040a14",
+        ).pack(side="left")
+
+        self.activity_state_var = tk.StringVar(value="IDLE")
+        self.activity_state_label = tk.Label(
+            act_header,
+            textvariable=self.activity_state_var,
+            font=("Consolas", 8, "bold"),
+            fg=self.TEXT_MUTED,
+            bg="#040a14",
+        )
+        self.activity_state_label.pack(side="right")
+
+        self.activity_text = tk.Text(
+            activity_inner,
+            height=5,
+            width=80,
+            font=("Consolas", 8),
+            fg=self.TEXT_PRIMARY,
+            bg="#040a14",
+            bd=0,
+            highlightthickness=0,
+            state="disabled",
+            padx=10,
+            pady=3,
+        )
+        self.activity_text.tag_config("running", foreground=self.ACCENT)
+        self.activity_text.tag_config("done", foreground=self.SUCCESS)
+        self.activity_text.tag_config("error", foreground=self.DANGER)
+        self.activity_text.tag_config("info", foreground="#b388ff")
+        self.activity_text.tag_config("dim", foreground=self.TEXT_MUTED)
+        self.activity_text.pack(fill="x")
+
+        # Subscribe to global ActivityTracker for real-time background streaming
+        try:
+            from engine.activity import activity_tracker
+            activity_tracker.subscribe(self.add_activity_event)
+        except Exception:
+            pass
+
         # ── Command History Panel ─────────────────────────────────────────
         history_outer = tk.Frame(self.root, bg=self.ACCENT_DIM, padx=1, pady=1)
-        history_outer.pack(fill="x", padx=60, pady=(10, 0))
+        history_outer.pack(fill="x", padx=60, pady=(8, 0))
 
         history_inner = tk.Frame(history_outer, bg=self.PANEL_BG)
         history_inner.pack(fill="both", expand=True)
@@ -274,6 +343,7 @@ class JarvisGUI:
         )
         self.history_text.pack(fill="x")
         self._history = []
+        self._load_previous_memory()
 
         # ── Buttons ───────────────────────────────────────────────────────
         btn_frame = tk.Frame(self.root, bg=self.BG)
@@ -314,6 +384,50 @@ class JarvisGUI:
             relief="flat",
         )
         self.stop_btn.pack(side="left", padx=10)
+
+        # ── Text Command Input (Type or Speak) ───────────────────────────
+        input_outer = tk.Frame(self.root, bg=self.ACCENT_DIM, padx=1, pady=1)
+        input_outer.pack(fill="x", padx=60, pady=(10, 0))
+
+        input_frame = tk.Frame(input_outer, bg=self.PANEL_BG)
+        input_frame.pack(fill="x")
+
+        tk.Label(
+            input_frame,
+            text="⌨ COMMAND:",
+            font=("Consolas", 9, "bold"),
+            fg=self.ACCENT,
+            bg=self.PANEL_BG,
+        ).pack(side="left", padx=(10, 5), pady=5)
+
+        self.input_entry = tk.Entry(
+            input_frame,
+            font=("Consolas", 10),
+            fg=self.TEXT_PRIMARY,
+            bg="#020408",
+            insertbackground=self.ACCENT,
+            bd=0,
+            relief="flat",
+        )
+        self.input_entry.pack(side="left", fill="x", expand=True, padx=5, pady=5)
+        self.input_entry.bind("<Return>", lambda event: self._on_text_submit())
+
+        self.send_btn = tk.Button(
+            input_frame,
+            text="EXECUTE ↵",
+            font=("Consolas", 9, "bold"),
+            fg="#000000",
+            bg=self.ACCENT,
+            activebackground=self.ACCENT_GLOW,
+            activeforeground="#000",
+            bd=0,
+            padx=12,
+            pady=3,
+            cursor="hand2",
+            command=self._on_text_submit,
+            relief="flat",
+        )
+        self.send_btn.pack(side="right", padx=(5, 10), pady=5)
 
         # ── Footer ────────────────────────────────────────────────────────
         footer_sep = tk.Canvas(
@@ -371,11 +485,11 @@ class JarvisGUI:
         self.canvas.delete("all")
         self._angle += 1.5
         self._pulse += 0.05
-        self._scan_y = (self._scan_y + 1.2) % 340
+        self._scan_y = (self._scan_y + 1.2) % 240
         self._waveform_phase += 0.12
         self._glitch_timer += 1
 
-        W, H = self.WIDTH, 340
+        W, H = self.WIDTH, 240
 
         # ── Hexagonal Grid Background ─────────────────────────────────────
         hex_size = 40
@@ -429,8 +543,8 @@ class JarvisGUI:
             )
 
         # ── Orb ───────────────────────────────────────────────────────────
-        base_radius = 65
-        pulse = math.sin(self._pulse) * 10 if self._listening else math.sin(self._pulse * 0.5) * 3
+        base_radius = 48
+        pulse = math.sin(self._pulse) * 7 if self._listening else math.sin(self._pulse * 0.5) * 2
         R = base_radius + pulse
 
         # Outer glow layers (concentric fading rings)
@@ -652,6 +766,11 @@ class JarvisGUI:
 
     # ── Button Handlers ───────────────────────────────────────────────────
 
+    def activate_neural_link(self):
+        """Programmatically activate listening loop (used for auto-start)."""
+        if not self._listening:
+            self._on_start_click()
+
     def _on_start_click(self):
         self._listening = True
         self.start_btn.config(state="disabled", bg=self.ACCENT_DIM)
@@ -671,7 +790,71 @@ class JarvisGUI:
         if self.on_stop:
             self.on_stop()
 
+    def _on_text_submit(self):
+        cmd = self.input_entry.get().strip()
+        if not cmd:
+            return
+        self.input_entry.delete(0, "end")
+        self.set_command(f'You entered: "{cmd}"')
+        self.set_status("⚙  Processing …")
+
+        def _execute():
+            from engine.activity import activity_tracker
+            try:
+                from engine.commands import process_command
+                process_command(cmd)
+            except Exception as e:
+                activity_tracker.step_error("EXEC", str(e))
+                self.set_status(f"Error: {e}")
+            finally:
+                if self._listening:
+                    self.set_status("🎤  Listening …")
+                else:
+                    try:
+                        from engine.actions import DialogState
+                        from engine.commands import conversation_manager
+                        if conversation_manager.state != DialogState.IDLE:
+                            self.set_status(f"💬 Waiting: {conversation_manager.state.value} (type or speak reply)")
+                        else:
+                            self.set_status("SYSTEM READY — SAY 'JARVIS' TO ACTIVATE")
+                    except Exception:
+                        self.set_status("SYSTEM READY — SAY 'JARVIS' TO ACTIVATE")
+
+        threading.Thread(target=_execute, daemon=True).start()
+
     # ── Public helpers (thread-safe via queue) ────────────────────────────
+
+    def _load_previous_memory(self):
+        """Restore previous conversation history into the GUI log."""
+        try:
+            from engine.memory import memory
+            turns = memory.get_recent_turns(limit=6)
+            if turns:
+                self.history_text.config(state="normal")
+                self.history_text.insert("end", "─── PREVIOUS CONVERSATION RESTORED ───\n")
+                for t in turns:
+                    u = t.get("user", "")
+                    s = t.get("summary", "") or t.get("assistant", "")[:80]
+                    if u:
+                        self.history_text.insert("end", f"▶ You: {u}\n")
+                        self._history.append(f"You: {u}")
+                    if s:
+                        self.history_text.insert("end", f"◆ Jarvis: {s}\n")
+                        self._history.append(f"Jarvis: {s}")
+                self.history_text.insert("end", "───────────────────────────────────────\n")
+                self.history_text.see("end")
+                self.history_text.config(state="disabled")
+                self.log_count_var.set(f"[{len(turns)} turns remembered]")
+        except Exception:
+            pass
+
+    def add_activity_event(self, event) -> None:
+        """Thread-safe callback from ActivityTracker to render background steps live."""
+        self._msg_queue.put(("activity", event))
+
+    def add_history_entry(self, sender: str, text: str):
+        """Thread-safe method to append dialogue turn to history log."""
+        self._msg_queue.put(("history_entry", (sender, text)))
 
     def set_status(self, text: str):
         self._msg_queue.put(("status", text))
@@ -688,12 +871,54 @@ class JarvisGUI:
             kind, value = self._msg_queue.get_nowait()
             if kind == "status":
                 self.status_var.set(value)
+            elif kind == "activity":
+                try:
+                    ev = value
+                    icons = {"running": "⟳", "done": "✓", "error": "✗", "info": "•"}
+                    icon = icons.get(ev.status, "•")
+                    line = f"[{ev.timestamp}] {icon} [{ev.stage}] {ev.message}\n"
+
+                    state_text = {
+                        "running": f"⟳ {ev.stage}",
+                        "done": "✓ READY",
+                        "error": "✗ ERROR",
+                        "info": f"• {ev.stage}",
+                    }.get(ev.status, "ACTIVE")
+                    state_color = {
+                        "running": self.ACCENT,
+                        "done": self.SUCCESS,
+                        "error": self.DANGER,
+                        "info": "#b388ff",
+                    }.get(ev.status, self.TEXT_MUTED)
+                    self.activity_state_var.set(state_text)
+                    self.activity_state_label.config(fg=state_color)
+
+                    self.activity_text.config(state="normal")
+                    self.activity_text.insert("end", line, ev.status)
+                    # Keep widget light by trimming oldest lines beyond 120
+                    if int(self.activity_text.index("end-1c").split(".")[0]) > 120:
+                        self.activity_text.delete("1.0", "20.0")
+                    self.activity_text.see("end")
+                    self.activity_text.config(state="disabled")
+                except Exception:
+                    pass
             elif kind == "cmd":
                 self.cmd_var.set(value)
                 # Add to history
                 if value and value.strip():
                     ts = time.strftime("%H:%M:%S")
                     entry = f"[{ts}] {value}"
+                    self._history.append(entry)
+                    self.log_count_var.set(f"[{len(self._history)} entries]")
+                    self.history_text.config(state="normal")
+                    self.history_text.insert("end", entry + "\n")
+                    self.history_text.see("end")
+                    self.history_text.config(state="disabled")
+            elif kind == "history_entry":
+                sender, text = value
+                if text and text.strip():
+                    ts = time.strftime("%H:%M:%S")
+                    entry = f"[{ts}] {sender}: {text}"
                     self._history.append(entry)
                     self.log_count_var.set(f"[{len(self._history)} entries]")
                     self.history_text.config(state="normal")

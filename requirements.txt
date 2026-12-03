@@ -13,3 +13,9 @@ google-genai
 python-dotenv
 openai
 anthropic
+uiautomation
+pywin32
+pypdf
+python-docx
+edge-tts
+watchdog
