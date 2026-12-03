@@ -1,0 +1,294 @@
+"""
+Jarvis 2.0 Voice Engine & Performance Optimization Test Suite
+Covers:
+1. Offline wake-word detection (no cloud calls by default, false-trigger gate, pause/resume/stop).
+2. Persistent reusable local SAPI recognizer & clean shutdown + concurrency safety.
+3. True concurrent Cloud STT race (fast Google wins immediately without blocking on slow Sarvam) & STT fallback.
+4. Microphone failure & cache invalidation handling.
+5. Unified TTS queue (FIFO ordering, offline fast ack, no overlapping playback) & interruption/cancellation.
+6. Contextual multi-turn conversation ("open Chrome" -> "search for ML" -> "open the second result").
+7. PerformanceMonitor accuracy (P50/P95/avg, counters, system resources).
+"""
+
+import io
+import os
+import shutil
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import MagicMock, patch
+
+import numpy as np
+import speech_recognition as sr
+
+
+class TestJarvisV2WakeWordAndMic(unittest.TestCase):
+    """Wake-word offline operation, false-activation gating, pause/resume, and mic resilience."""
+
+    def test_01_wake_word_offline_only_no_cloud_calls(self):
+        from engine.wakeword import WakeWordDetector
+
+        triggered = []
+        det = WakeWordDetector(
+            on_wake=lambda cmd="": triggered.append(cmd),
+            allow_cloud_fallback=False,
+            cooldown_seconds=0.05,
+        )
+        det._is_running = True
+        det._is_paused = False
+
+        # Generate synthetic speech-like 0.4s PCM (16kHz int16) with clean tone (passes ZCR + RMS gate)
+        t = np.linspace(0, 0.4, int(16000 * 0.4), endpoint=False)
+        pcm = (np.sin(2 * np.pi * 440.0 * t) * 4000).astype(np.int16).tobytes()
+
+        with patch("engine.local_stt.local_stt.recognize_wake_word", return_value="hey jarvis open chrome") as mock_local, \
+             patch.object(det._recognizer, "recognize_google") as mock_cloud:
+            hit = det.process_pcm_utterance(pcm, sample_rate=16000)
+
+        self.assertTrue(hit)
+        mock_local.assert_called_once()
+        mock_cloud.assert_not_called()
+        self.assertEqual(triggered, ["open chrome"])
+        # pause() should have been invoked cleanly on trigger
+        self.assertTrue(det._is_paused)
+
+    def test_02_wake_word_rejects_silence_and_noise_clicks(self):
+        from engine.wakeword import WakeWordDetector
+
+        det = WakeWordDetector()
+        det._is_running = True
+        det._is_paused = False
+
+        silent_pcm = b"\x00\x00" * 4800
+        too_short_pcm = b"\xff\x0f" * 500
+        self.assertFalse(det.process_pcm_utterance(silent_pcm))
+        self.assertFalse(det.process_pcm_utterance(too_short_pcm))
+
+    def test_03_pause_from_wake_worker_does_not_wait_for_its_own_stream(self):
+        from engine.wakeword import WakeWordDetector
+
+        det = WakeWordDetector()
+        det._worker_thread = threading.current_thread()
+        det._stream_released_event.clear()
+
+        started = time.perf_counter()
+        det.pause()
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+
+        # The current worker can only release its stream after pause() returns.
+        self.assertLess(elapsed_ms, 50.0)
+        self.assertTrue(det._is_paused)
+
+    def test_04_mic_cache_and_failure_handling(self):
+        from engine.mic import SoundDeviceMicrophone, get_microphone
+
+        SoundDeviceMicrophone.invalidate_device_cache()
+        dev = SoundDeviceMicrophone._get_best_input_device()
+        # Cached lookup should be near-instant (<1ms)
+        t0 = time.perf_counter()
+        dev2 = SoundDeviceMicrophone._get_best_input_device()
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertEqual(dev, dev2)
+        self.assertLess(dt_ms, 5.0)
+
+        # Missing both backends must raise a clear RuntimeError (never hide critically)
+        with patch.dict("sys.modules", {"sounddevice": None}), \
+             patch("engine.mic.sr.Microphone", side_effect=OSError("PyAudio missing")):
+            with self.assertRaises(RuntimeError):
+                get_microphone()
+
+
+class TestJarvisV2STTRaceAndLocalSAPI(unittest.TestCase):
+    """Concurrent STT winner selection, failure fallback, and local SAPI reuse & thread safety."""
+
+    def test_05_parallel_stt_fast_google_beats_slow_sarvam(self):
+        from engine.speech import _recognize_hybrid
+
+        # Build dummy 0.5s AudioData
+        pcm = (np.ones(8000, dtype=np.int16) * 500).tobytes()
+        audio = sr.AudioData(pcm, 16000, 2)
+
+        def slow_sarvam(*args, **kwargs):
+            time.sleep(2.0)  # Intentionally slow
+            return "slow sarvam response"
+
+        def fast_google(self_rec, audio_arg, language="en-IN"):
+            if language == "en-IN":
+                time.sleep(0.03)
+                return "what is the time"
+            time.sleep(0.5)
+            return "what is the time us"
+
+        fake_sarvam = MagicMock()
+        fake_sarvam.is_configured = True
+        fake_sarvam.transcribe_wav_bytes.side_effect = slow_sarvam
+
+        with patch("engine.local_stt.local_stt.recognize_local_command", return_value=None), \
+             patch("engine.sarvam.sarvam_client", fake_sarvam), \
+             patch("engine.speech.sr.Recognizer.recognize_google", new=fast_google):
+            t0 = time.perf_counter()
+            res = _recognize_hybrid(audio)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        self.assertEqual(res, "what is the time")
+        # Must NOT block 2000ms waiting for Sarvam when Google finished in ~30ms!
+        self.assertLess(elapsed_ms, 600.0)
+
+    def test_06_parallel_stt_all_cloud_fail_gracefully(self):
+        from engine.speech import _recognize_hybrid
+        from engine.perf import perf_monitor
+
+        before_fail = perf_monitor.get_summary()["counters"].get("stt_failures", 0)
+        pcm = (np.ones(8000, dtype=np.int16) * 500).tobytes()
+        audio = sr.AudioData(pcm, 16000, 2)
+
+        fake_sarvam = MagicMock()
+        fake_sarvam.is_configured = True
+        fake_sarvam.transcribe_wav_bytes.return_value = None
+
+        with patch("engine.local_stt.local_stt.recognize_local_command", return_value=None), \
+             patch("engine.sarvam.sarvam_client", fake_sarvam), \
+             patch("engine.speech.sr.Recognizer.recognize_google", side_effect=sr.UnknownValueError()):
+            res = _recognize_hybrid(audio)
+
+        self.assertIsNone(res)
+        after_fail = perf_monitor.get_summary()["counters"].get("stt_failures", 0)
+        self.assertEqual(after_fail, before_fail + 1)
+
+    def test_07_persistent_local_sapi_thread_safety_and_cleanup(self):
+        from engine.local_stt import LocalSpeechEngine
+
+        eng = LocalSpeechEngine()
+        ok = eng.ensure_started()
+        self.assertTrue(ok)
+
+        silent = b"\x00\x00" * 8000
+        results = []
+        errs = []
+
+        def _worker():
+            try:
+                results.append(eng.recognize_wake_word(silent))
+            except Exception as e:
+                errs.append(e)
+
+        threads = [threading.Thread(target=_worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=3.0)
+
+        self.assertEqual(errs, [])
+        self.assertEqual(len(results), 4)
+        eng.shutdown()
+        self.assertFalse(eng._started)
+
+
+class TestJarvisV2TTSQueueAndInterruption(unittest.TestCase):
+    """Unified TTS FIFO queue, zero overlap, offline ack, and interruption."""
+
+    def test_08_tts_queue_fifo_and_interruption(self):
+        from engine.neural_tts import NeuralTTS
+
+        tmp_cache = tempfile.mkdtemp()
+        tts = NeuralTTS(cache_dir=tmp_cache)
+        try:
+            tts._edge_available = False  # Deterministic offline SAPI mock test
+            spoken_order = []
+
+            def fake_sapi(text, item_epoch):
+                spoken_order.append(text)
+                # Simulate slow utterance to test interrupt() cancellation of subsequent queued items
+                for _ in range(25):
+                    if item_epoch != tts._epoch or tts._interrupt_event.is_set():
+                        return False
+                    time.sleep(0.01)
+                return True
+
+            with patch.object(tts, "_fallback_sapi_speak", side_effect=fake_sapi):
+                tts.speak_async("First long sentence", prefer_offline=True)
+                tts.speak_async("Second sentence that should be purged", prefer_offline=True)
+                time.sleep(0.04)  # Let first item enter playback
+                tts.interrupt()
+                time.sleep(0.08)
+
+            self.assertEqual(spoken_order, ["First long sentence"])
+            self.assertEqual(tts.queue_size, 0)
+            self.assertFalse(tts.is_speaking)
+        finally:
+            tts.shutdown()
+            shutil.rmtree(tmp_cache, ignore_errors=True)
+
+
+class TestJarvisV2RoutingContextAndPerf(unittest.TestCase):
+    """Priority command routing, multi-turn browser context, and PerformanceMonitor stats."""
+
+    def setUp(self):
+        from engine.commands import conversation_manager
+        conversation_manager.reset()
+        conversation_manager.last_browser = None
+        conversation_manager.last_search_query = None
+        conversation_manager.config.dry_run = True
+
+    @patch("engine.commands.speak")
+    def test_09_contextual_chrome_search_and_second_result(self, mock_speak):
+        from engine.commands import process_command, conversation_manager
+        from engine.browser import get_browser_agent
+        from engine.browser.dom import DOMParser
+
+        html = """
+        <html><head><title>Google - machine learning courses</title></head><body>
+            <a href="https://coursera.org/ml">First Course</a>
+            <a href="https://fast.ai/ml">Second Course Result</a>
+            <a href="https://stanford.edu/cs229">Third Course</a>
+        </body></html>
+        """
+        agent = get_browser_agent()
+        agent.tools.headless = True
+        agent.tools.current_url = "https://www.google.com/search?q=machine+learning+courses"
+        agent.tools.current_observation = DOMParser.parse_html(html, url=agent.tools.current_url)
+
+        with patch("engine.commands.local_app_index.resolve_app", return_value=("chrome", "chrome.exe")), \
+             patch("engine.commands.local_app_index.launch_target", return_value=True), \
+             patch("engine.actions.registry.SearchWebTool.execute") as mock_search, \
+             patch.object(agent.tools, "navigate", return_value=True) as mock_nav:
+            mock_search.return_value = MagicMock(
+                success=True,
+                output="Searched web for: 'machine learning courses' on Chrome",
+                verified=True,
+                error=None,
+            )
+
+            # Turn 1: Open Chrome
+            self.assertTrue(process_command("Hey Jarvis, open Chrome."))
+            self.assertEqual(conversation_manager.last_browser, "chrome")
+
+            # Turn 2: Contextual search without repeating Chrome
+            self.assertTrue(process_command("Search for machine learning courses."))
+            mock_search.assert_called()
+
+            # Turn 3: Open the second result
+            self.assertTrue(process_command("Open the second result."))
+            mock_nav.assert_called_with("https://fast.ai/ml")
+
+    def test_10_performance_monitor_p50_p95_avg(self):
+        from engine.perf import PerformanceMonitor
+
+        pm = PerformanceMonitor()
+        for v in (10.0, 20.0, 30.0, 40.0, 100.0):
+            pm.record("stt_ms", v)
+        pm.increment("wake_detections", 2)
+
+        snap = pm.get_summary()
+        stt = snap["metrics"]["stt_ms"]
+        self.assertEqual(stt["count"], 5)
+        self.assertAlmostEqual(stt["avg_ms"], 40.0, places=1)
+        self.assertAlmostEqual(stt["p50_ms"], 30.0, places=1)
+        self.assertGreaterEqual(stt["p95_ms"], 80.0)
+        self.assertEqual(snap["counters"]["wake_detections"], 2)
+        self.assertIn("JARVIS 2.0 PERFORMANCE TELEMETRY", pm.format_report())
+
+
+if __name__ == "__main__":
+    unittest.main()

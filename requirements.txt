@@ -1,21 +1,34 @@
+# Core Voice, Audio & Speech
 SpeechRecognition==3.10.4
+sounddevice
+numpy
 pyttsx3==2.90
-PyAudio==0.2.14
-pywhatkit==5.4
-wikipedia==1.4.0
-pyjokes==0.7.2
-pyautogui
-psutil
-pyperclip
-requests
-screen_brightness_control
+edge-tts
+# Optional legacy PyAudio fallback (pre-3.13 Windows wheels only; sounddevice is primary)
+PyAudio; sys_platform == "win32" and python_version < "3.13"
+
+# AI & HTTP Integrations
 google-genai
-python-dotenv
 openai
 anthropic
-uiautomation
-pywin32
+requests
+python-dotenv
+
+# Windows Desktop & System Automation
+pywin32; sys_platform == "win32"
+uiautomation; sys_platform == "win32"
+pyautogui
+pyperclip
+psutil
+screen_brightness_control
+pywhatkit
+wikipedia
+pyjokes
+
+# Vision, Screen Intelligence & RAG Knowledge Base
+opencv-python
+pillow
+beautifulsoup4
 pypdf
 python-docx
-edge-tts
 watchdog

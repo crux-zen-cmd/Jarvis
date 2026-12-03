@@ -468,6 +468,15 @@ class JarvisGUI:
             bg="#040810",
         ).pack(side="left", padx=10, pady=6)
 
+        self.perf_var = tk.StringVar(value="PERF: READY")
+        tk.Label(
+            footer,
+            textvariable=self.perf_var,
+            font=("Consolas", 8),
+            fg=self.ACCENT2,
+            bg="#040810",
+        ).pack(side="left", padx=10, pady=6)
+
         self.uptime_var = tk.StringVar(value="UPTIME: 0s")
         tk.Label(
             footer,
@@ -751,6 +760,12 @@ class JarvisGUI:
             ram = psutil.virtual_memory().percent
             self.cpu_var.set(f"CPU: {cpu:.0f}%")
             self.ram_var.set(f"RAM: {ram:.0f}%")
+
+        try:
+            from engine.perf import perf_monitor
+            self.perf_var.set(perf_monitor.format_compact_badge())
+        except Exception:
+            pass
 
         elapsed = int(time.time() - self._start_time)
         mins, secs = divmod(elapsed, 60)

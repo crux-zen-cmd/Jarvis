@@ -135,6 +135,12 @@ class Jarvis:
 
     def _handle_wake_word_ui(self, trailing_command: str = ""):
         try:
+            from engine.neural_tts import neural_tts
+            if neural_tts.is_speaking:
+                neural_tts.interrupt()
+        except Exception:
+            pass
+        try:
             self.gui.root.deiconify()
             self.gui.root.lift()
             self.gui.root.attributes("-topmost", True)
@@ -242,6 +248,12 @@ class Jarvis:
             pass
 
         try:
+            from engine.neural_tts import neural_tts
+            if neural_tts.is_speaking:
+                neural_tts.interrupt()
+        except Exception:
+            pass
+        try:
             self.gui.root.deiconify()
             self.gui.root.lift()
             self.gui.root.attributes("-topmost", True)
@@ -327,6 +339,16 @@ class Jarvis:
         finally:
             study_focus_manager.stop_session()
             wake_detector.stop()
+            try:
+                from engine.local_stt import local_stt
+                local_stt.shutdown()
+            except Exception:
+                pass
+            try:
+                from engine.neural_tts import neural_tts
+                neural_tts.shutdown()
+            except Exception:
+                pass
             self.ipc_server.stop()
 
 

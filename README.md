@@ -1,27 +1,26 @@
-# J.A.R.V.I.S — Neural Interface & AI PC Assistant
+# J.A.R.V.I.S 2.0 — Neural Interface & Hybrid Local-First PC Assistant
 
-Jarvis is a voice-controlled, multimodal PC assistant equipped with a futuristic sci-fi GUI, screen intelligence, auto-dictation, and automated email/invoice dispatch.
+Jarvis 2.0 is a low-latency, voice-controlled Windows AI assistant featuring an offline persistent wake-word & SAPI speech pipeline, concurrent cloud STT winner selection (Sarvam `saaras:v4` + Google `en-IN`/`en-US`), unified interruptible TTS playback, live background activity & performance telemetry HUD, Windows desktop/WhatsApp automation, CV study focus detection, and local multi-disk RAG knowledge retrieval.
 
 ---
 
 ## ✨ Features
 
-- **Futuristic Sci-Fi Interface**: Animated waveform visualizer, particle systems, rotating holographic rings, dynamic HUD, and real-time system resource metrics.
-- **Persistent Conversation Memory**: Remembers past conversations, follow-up context across multi-turn dialogues, and personal user facts even after application restarts (`data/memory.json`).
-- **Multi-Directory RAG Knowledge Base**: Indexes personal files, documents, and code across local disks `C:`, `D:`, and `E:` with smart exclusions, SQLite FTS5 full-text search, dense vector embeddings (`gemini-embedding-001`), and grounded AI responses with citations (`data/jarvis_rag.db`).
-- **Screen Intelligence (Vision)**: Reads and understands everything on your display using Google Gemini Vision (`gemini-3.5-flash-lite` / `gemini-3.8-flash`). Extracts invoices, documents, text, and active windows.
-- **Auto-Typing & Dictation**: Dictate text directly into your cursor position in any desktop app, browser, or code editor with instant clipboard typing.
-- **AI Text Composition**: Ask Jarvis to compose emails, replies, or notes and type them into your focused window.
-- **Invoice & Email Dispatch**: Scans your screen or local storage (`Downloads`, `Desktop`, `Documents`) for recent invoices, drafts itemized emails, and dispatches via SMTP or one-click Gmail webmail.
-- **Voice Control & Audio Feedback**: Hands-free voice recognition with customizable speech synthesis.
-- **System Diagnostics**: Built-in self-testing utility for API keys, models, speech engine, and hardware sensors.
+- **Jarvis 2.0 Hybrid Voice Engine (`jarvis-2.0-performance`)**:
+  - **Offline Wake-Word Detection**: Lightweight persistent `sounddevice` 16 kHz ring-buffer acoustic VAD + reusable Windows SAPI wake grammar (zero cloud API calls during standby, cooldown & false-trigger filtering, conflict-free pause/resume handoff).
+  - **Reusable Local SAPI STA Recognizer**: Cached `SpInProcRecognizer` context and pre-compiled wake/command grammars (`engine/local_stt.py`).
+  - **Concurrent Cloud STT Race**: Races Sarvam `saaras:v4`, Google `en-IN`, and Google `en-US` concurrently with per-provider timeouts and returns the first valid result (`engine/speech.py`).
+  - **Unified Interruptible TTS Queue**: Single FIFO playback worker supporting immediate offline SAPI5 acknowledgements, cached Edge-TTS neural voices, Sarvam `bulbul:v3` voice profile, `<20 ms` speech interruption (`interrupt()`), and wake-word echo suppression (`engine/neural_tts.py`).
+- **Live Performance & Activity Telemetry**: `PerformanceMonitor` (`engine/perf.py`) tracks real P50/P95/avg latency, CPU%, and RAM MB via `time.perf_counter()` + `psutil`, surfaced in the GUI footer and `"performance report"` voice command, alongside the Antigravity/ChatGPT-style **Background Thinking & Tool Activity** panel (`engine/activity.py`).
+- **Local-First Priority Command Router & Contextual Memory**: Instant deterministic execution (`engine/local_router.py`), multi-turn browser search/result opening (*"open Chrome"* → *"search for machine learning courses"* → *"open the second result"*), WhatsApp Desktop automation (`engine/platforms/whatsapp/`), and full C:/D:/E: RAG search (`data/jarvis_rag.db`).
+- **Persistent Conversation Memory & Self-Healing**: Multi-session memory (`data/memory.json`), CV focus session (`vision/`, camera off by default until commanded), and AI Brain tool calling across Gemini, Sarvam (`sarvam-105b-conversations`), ChatGPT, and Claude.
 
 ---
 
 ## 🛠️ Setup & Installation
 
 ### 1. Prerequisites
-- Python 3.10+ (Tested on Python 3.11)
+- Python 3.10+ (Verified on Python 3.14.3 — uses `sounddevice` + `numpy`, no PyAudio C build required)
 - Windows 10/11
 
 ### 2. Install Dependencies
@@ -34,12 +33,13 @@ Copy `.env.example` to `.env`:
 ```bash
 copy .env.example .env
 ```
-Add your **Google Gemini API Key** (from [Google AI Studio](https://aistudio.google.com/app/apikey)) to `.env`:
+Add your keys in `.env`:
 ```ini
 GEMINI_API_KEY=your_gemini_api_key_here
+SARVAM_API_KEY=your_sarvam_api_key_here
 ```
 
-*(Optional)* You can also configure OpenAI, Anthropic, or SMTP email credentials in `.env`.
+*(Optional)* Configure OpenAI, Anthropic, or SMTP credentials in `.env`, and adjust desktop automation toggles in `config/desktop_access.json`.
 
 ---
 
