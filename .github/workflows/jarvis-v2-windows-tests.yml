@@ -1,0 +1,37 @@
+name: JARVIS 2.0 Windows tests
+
+on:
+  push:
+    branches:
+      - test/jarvis-v2-windows-ci
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  voice-and-performance:
+    name: Voice, wake-word, STT, TTS and routing tests
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: requirements.txt
+
+      - name: Install project dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Compile Python modules
+        run: python -m compileall -q engine gui main.py
+
+      - name: Run JARVIS 2.0 regression suite
+        run: python -m unittest -v test_jarvis_v2_voice_and_perf.py
