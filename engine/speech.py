@@ -24,9 +24,9 @@ from .mic import get_microphone, list_microphones
 from .neural_tts import neural_tts
 
 
-def speak(text: str) -> None:
-    """Convert *text* to audible speech using high-fidelity neural voice (blocking)."""
-    neural_tts.speak(text)
+def speak(text: str, prefer_offline: bool = False) -> None:
+    """Speak synchronously, optionally preferring immediate offline SAPI for short replies."""
+    neural_tts.speak(text, prefer_offline=prefer_offline)
 
 
 def speak_async(text: str) -> None:

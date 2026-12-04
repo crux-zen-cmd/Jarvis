@@ -272,12 +272,12 @@ def _process_command_impl(command: str, t_start: float) -> bool:
         stt = snap["metrics"].get("stt_ms")
         tot = snap["metrics"].get("total_command_ms")
         res = snap["resources"]
-        parts = [f"RAM {res['ram_mb']:.0f} megabytes, CPU {res['cpu_percent']:.0f} percent"]
+        parts = [f"RAM {res['ram_mb']:.0f} MB", f"CPU {res['cpu_percent']:.0f} percent"]
         if stt:
-            parts.append(f"median STT {stt['p50_ms']:.0f} milliseconds")
+            parts.append(f"STT {stt['p50_ms']:.0f} ms")
         if tot:
-            parts.append(f"median command {tot['p50_ms']:.0f} milliseconds")
-        spoken = "Performance summary sir: " + ", ".join(parts) + "."
+            parts.append(f"command {tot['p50_ms']:.0f} ms")
+        spoken = "Performance summary: " + ", ".join(parts) + "."
         _fast_speak(spoken)
         _record_turn(command, spoken, provider="system")
         return True
@@ -1831,7 +1831,8 @@ def _process_command_impl(command: str, t_start: float) -> bool:
     activity_tracker.finish_task(summary, success=True)
 
     # Keep the final answer synchronous so the continuous listen loop cannot cut it off.
-    speak(summary)
+    # Short summaries use immediate offline SAPI; longer answers retain neural Edge-TTS.
+    speak(summary, prefer_offline=(len(summary.strip()) <= 85))
     if _gui_instance and hasattr(_gui_instance, "add_history_entry"):
         _gui_instance.add_history_entry("Jarvis", summary)
     return True

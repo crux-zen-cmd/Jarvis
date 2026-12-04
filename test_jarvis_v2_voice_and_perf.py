@@ -482,6 +482,10 @@ class TestJarvisV2RoutingContextAndPerf(unittest.TestCase):
         self.assertEqual([call.args[0] for call in mock_speak.call_args_list], [
             "Thinking...", "Summary sir."
         ])
+        self.assertEqual(mock_speak.call_args_list[0].kwargs, {})
+        self.assertEqual(
+            mock_speak.call_args_list[1].kwargs, {"prefer_offline": True}
+        )
         after = perf_monitor.get_metric_stats("ai_turn_ms")
         self.assertIsNotNone(after)
         self.assertEqual(after.count, before_count + 1)
