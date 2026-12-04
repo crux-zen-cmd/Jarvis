@@ -68,6 +68,42 @@ def _record_turn(user_cmd: str, reply: str, provider: str = "system") -> None:
     except Exception:
         pass
 
+
+_BROWSER_NAMES = (
+    "google chrome", "microsoft edge", "brave", "chrome", "edge", "firefox",
+)
+_BROWSER_CANONICAL = {
+    "google chrome": "chrome",
+    "microsoft edge": "edge",
+    "brave": "brave",
+    "chrome": "chrome",
+    "edge": "edge",
+    "firefox": "firefox",
+}
+
+
+def _parse_default_browser_command(command: str):
+    """Return ('set', browser), ('query', None), or None for explicit browser preferences."""
+    clean = (command or "").strip().lower().rstrip(".?!")
+    browser_alt = "|".join(re.escape(name) for name in _BROWSER_NAMES)
+    patterns = (
+        rf"(?:set|change|use)\s+(?:the\s+)?default browser\s+(?:to|as|be)\s+({browser_alt})(?: browser)?",
+        rf"(?:make|set)\s+({browser_alt})(?: browser)?\s+(?:my|the)\s+default browser",
+        rf"use\s+({browser_alt})(?: browser)?\s+as\s+(?:my\s+)?default browser",
+        rf"set\s+({browser_alt})(?: browser)?\s+as\s+(?:my\s+)?default browser",
+    )
+    for pattern in patterns:
+        match = re.fullmatch(pattern, clean)
+        if match:
+            return "set", _BROWSER_CANONICAL[match.group(1)]
+
+    if re.fullmatch(
+        r"(?:what(?:'s| is)|which is)\s+(?:my\s+)?default browser", clean
+    ):
+        return "query", None
+    return None
+
+
 # Conversation Manager for multi-turn computer automation
 conversation_manager = ConversationManager()
 _gui_instance = None
@@ -290,6 +326,35 @@ def _process_command_impl(command: str, t_start: float) -> bool:
     cmd = re.sub(r"\b(?:whatsa+p+|watsa+p+|what's\s*app|whats\s*app|whatapp)\b", "whatsapp", cmd)
     cmd = re.sub(r"\b(?:msg|msgs|mesg|mssg)\b", "message", cmd)
     cmd = re.sub(r"\bsending\s+(?:a\s+)?message\b", "send message", cmd)
+    # Common folder nouns misheard by STT; normalize only in the command layer.
+    cmd = re.sub(r"\bdownloaders\b", "downloads", cmd)
+    cmd = re.sub(r"\bfile explorers\b", "file explorer", cmd)
+    cmd = re.sub(r"\bdocument sections?\b", "documents", cmd)
+
+    # Explicit browser preferences are settings, not open-ended AI questions.
+    browser_intent = _parse_default_browser_command(cmd)
+    if browser_intent:
+        action, requested_browser = browser_intent
+        if action == "set":
+            if memory.remember_fact("default_browser", requested_browser):
+                conversation_manager.default_browser = requested_browser
+                conversation_manager.last_browser = requested_browser
+                msg = (
+                    f"Saved {requested_browser.title()} as your default browser sir. "
+                    "General web searches will use it."
+                )
+            else:
+                msg = "I couldn't save your browser preference to memory sir."
+        else:
+            current_browser = (
+                memory.facts.get("default_browser")
+                or conversation_manager.default_browser
+                or "chrome"
+            )
+            msg = f"Your saved default browser is {current_browser.title()} sir."
+        _fast_speak(msg)
+        _record_turn(command, msg, provider="system")
+        return True
 
     # ════════════════════════════════════════════════════════════════════════
     # PRIORITY 0: COMPUTER VISION STUDY FOCUS SESSION (Camera Only On-Demand)
@@ -694,6 +759,23 @@ def _process_command_impl(command: str, t_start: float) -> bool:
             _fast_speak(f"Pressed {key}, sir.")
         except Exception as e:
             _fast_speak(f"Could not press {key}: {e}")
+        return True
+
+    if cmd in ("open default browser", "launch default browser"):
+        browser = (
+            memory.facts.get("default_browser")
+            or conversation_manager.default_browser
+            or "chrome"
+        )
+        resolved = local_app_index.resolve_app(browser)
+        if resolved and local_app_index.launch_target(resolved[1]):
+            conversation_manager.last_browser = browser
+            perf_monitor.increment("local_routed")
+            msg = f"Opening your default browser, {browser.title()}, sir."
+        else:
+            msg = f"I couldn't locate your saved default browser, {browser.title()}, sir."
+        _fast_speak(msg)
+        _record_turn(command, msg, provider="system")
         return True
 
     if cmd.startswith("open ") or cmd.startswith("launch "):

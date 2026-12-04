@@ -40,6 +40,13 @@ TRACKED_METRICS = (
     "tool_execution_ms",
     "app_launch_ms",
     "ai_provider_ms",
+    "ai_context_build_ms",
+    "ai_memory_save_ms",
+    "ai_gemini_api_ms",
+    "ai_chatgpt_api_ms",
+    "ai_claude_api_ms",
+    "ai_sarvam_api_ms",
+    "ai_model_fallback_ms",
     "ai_turn_ms",
     "tts_queue_wait_ms",
     "tts_generation_ms",
@@ -56,6 +63,8 @@ TRACKED_COUNTERS = (
     "ai_routed",
     "external_routed",
     "tts_interruptions",
+    "ai_api_errors",
+    "ai_model_fallbacks",
 )
 
 

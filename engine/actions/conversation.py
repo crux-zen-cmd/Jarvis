@@ -68,8 +68,20 @@ class ConversationManager:
         self.pending_plan: Optional[ActionPlan] = None
         self.ambiguous_matches: list[str] = []
         self.last_recipient: Optional[str] = None
+        self.default_browser: Optional[str] = None
         self.last_browser: Optional[str] = None
         self.last_search_query: Optional[str] = None
+
+        # Restore the user's explicit browser preference across JARVIS restarts.
+        try:
+            from ..memory import memory
+            preferred = str(memory.facts.get("default_browser", "")).strip().lower()
+            if preferred in {"brave", "chrome", "edge", "firefox"}:
+                self.default_browser = preferred
+                self.last_browser = preferred
+        except Exception:
+            self.default_browser = None
+            self.last_browser = None
 
     def reset(self):
         """Reset conversation state to IDLE."""

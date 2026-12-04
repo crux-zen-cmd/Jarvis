@@ -129,6 +129,23 @@ class _LazyAIClients(dict):
 clients = _LazyAIClients()
 
 
+def _timed_ai_api_call(metric: str, call, *, is_fallback: bool = False):
+    """Run one provider API attempt and record its latency even when it fails."""
+    from .perf import perf_monitor
+
+    started = time.perf_counter()
+    try:
+        return call()
+    except Exception:
+        perf_monitor.increment("ai_api_errors")
+        raise
+    finally:
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        perf_monitor.record(metric, elapsed_ms)
+        if is_fallback:
+            perf_monitor.record("ai_model_fallback_ms", elapsed_ms)
+
+
 def send_whatsapp_message_tool(recipient: str = "", message: str = "") -> str:
     """
     Integrated WhatsApp Messaging Tool for Jarvis AI Brain.
@@ -402,6 +419,8 @@ def _get_ai_response_impl(
     Queries the specified AI for a response with persistent conversation memory.
     Returns a tuple of (short_summary, full_response).
     """
+    from .perf import perf_monitor
+
     if ai_provider not in clients:
         error_msg = f"Sir, I don't have {ai_provider} configured. Available AIs: {', '.join(clients.keys())}"
         return error_msg, error_msg
@@ -411,6 +430,7 @@ def _get_ai_response_impl(
     model = client_config["model"]
 
     # Construct system instruction with remembered profile facts
+    context_started = time.perf_counter()
     system_instruction = (
         "You are Jarvis, an advanced local AI PC assistant running directly on Yash's Windows computer.\n"
         "You have FULL system and desktop access already configured via config/desktop_access.json and built-in integration tools:\n"
@@ -453,6 +473,9 @@ def _get_ai_response_impl(
         "Summary: [1 sentence summary]\n"
         "Full: [detailed answer]\n\n"
     )
+    perf_monitor.record(
+        "ai_context_build_ms", (time.perf_counter() - context_started) * 1000.0
+    )
 
     try:
         if ai_provider == "gemini":
@@ -474,6 +497,9 @@ def _get_ai_response_impl(
             contents_to_try.append(fallback_prompt)
 
             for m in models_to_try:
+                is_model_fallback = m != model
+                if is_model_fallback:
+                    perf_monitor.increment("ai_model_fallbacks")
                 for c in contents_to_try:
                     try:
                         if isinstance(c, list):
@@ -485,15 +511,23 @@ def _get_ai_response_impl(
                                 )
                             except Exception:
                                 cfg = {"system_instruction": system_instruction}
-                            response = client.models.generate_content(
-                                model=m,
-                                contents=c,
-                                config=cfg,
+                            response = _timed_ai_api_call(
+                                "ai_gemini_api_ms",
+                                lambda: client.models.generate_content(
+                                    model=m,
+                                    contents=c,
+                                    config=cfg,
+                                ),
+                                is_fallback=is_model_fallback,
                             )
                         else:
-                            response = client.models.generate_content(
-                                model=m,
-                                contents=c,
+                            response = _timed_ai_api_call(
+                                "ai_gemini_api_ms",
+                                lambda: client.models.generate_content(
+                                    model=m,
+                                    contents=c,
+                                ),
+                                is_fallback=is_model_fallback,
                             )
                         if response and response.text:
                             break
@@ -501,10 +535,14 @@ def _get_ai_response_impl(
                         # Retry once without tools if model/mock rejects function calling
                         if isinstance(c, list):
                             try:
-                                response = client.models.generate_content(
-                                    model=m,
-                                    contents=c,
-                                    config={"system_instruction": system_instruction},
+                                response = _timed_ai_api_call(
+                                    "ai_gemini_api_ms",
+                                    lambda: client.models.generate_content(
+                                        model=m,
+                                        contents=c,
+                                        config={"system_instruction": system_instruction},
+                                    ),
+                                    is_fallback=is_model_fallback,
                                 )
                                 if response and response.text:
                                     break
@@ -532,9 +570,12 @@ def _get_ai_response_impl(
                     {"role": "system", "content": system_instruction},
                     {"role": "user", "content": prompt},
                 ]
-            response = client.chat.completions.create(
-                model=model,
-                messages=messages,
+            response = _timed_ai_api_call(
+                "ai_chatgpt_api_ms",
+                lambda: client.chat.completions.create(
+                    model=model,
+                    messages=messages,
+                ),
             )
             text = response.choices[0].message.content
 
@@ -543,11 +584,14 @@ def _get_ai_response_impl(
                 messages = memory.get_claude_messages(current_prompt=prompt, limit=10)
             else:
                 messages = [{"role": "user", "content": prompt}]
-            response = client.messages.create(
-                model=model,
-                max_tokens=1024,
-                system=system_instruction,
-                messages=messages,
+            response = _timed_ai_api_call(
+                "ai_claude_api_ms",
+                lambda: client.messages.create(
+                    model=model,
+                    max_tokens=1024,
+                    system=system_instruction,
+                    messages=messages,
+                ),
             )
             text = response.content[0].text
 
@@ -564,10 +608,18 @@ def _get_ai_response_impl(
                     {"role": "user", "content": prompt},
                 ]
             try:
-                text = client.chat_completion(messages=messages, model=model)
+                text = _timed_ai_api_call(
+                    "ai_sarvam_api_ms",
+                    lambda: client.chat_completion(messages=messages, model=model),
+                )
             except Exception:
+                perf_monitor.increment("ai_model_fallbacks")
                 fb_model = client_config.get("fallback_model", "sarvam-105b")
-                text = client.chat_completion(messages=messages, model=fb_model)
+                text = _timed_ai_api_call(
+                    "ai_sarvam_api_ms",
+                    lambda: client.chat_completion(messages=messages, model=fb_model),
+                    is_fallback=True,
+                )
 
         summary = "I've processed your request sir."
         full_response = text
@@ -585,6 +637,7 @@ def _get_ai_response_impl(
 
         # Persist conversation turn
         if save_to_history:
+            memory_save_started = time.perf_counter()
             try:
                 memory.add_turn(
                     user_message=prompt,
@@ -594,6 +647,11 @@ def _get_ai_response_impl(
                 )
             except Exception as e:
                 print(f"[Jarvis-Memory] Warning: Could not record turn: {e}")
+            finally:
+                perf_monitor.record(
+                    "ai_memory_save_ms",
+                    (time.perf_counter() - memory_save_started) * 1000.0,
+                )
 
         return summary, full_response
 

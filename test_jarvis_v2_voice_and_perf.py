@@ -585,5 +585,119 @@ class TestJarvisV2RoutingContextAndPerf(unittest.TestCase):
         self.assertIsNotNone(after)
         self.assertEqual(after.count, before_count + 1)
 
+
+    def test_19_ai_api_metrics_separate_provider_calls_and_model_fallbacks(self):
+        from types import SimpleNamespace
+        from engine.brain import get_ai_response
+        from engine.perf import perf_monitor
+
+        responses = [
+            RuntimeError("primary model temporarily unavailable"),
+            SimpleNamespace(text="Summary: Ready sir.\\nFull: Provider fallback completed."),
+        ]
+        requested_models = []
+
+        def fake_generate_content(**kwargs):
+            requested_models.append(kwargs["model"])
+            result = responses.pop(0)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        fake_client = SimpleNamespace(
+            models=SimpleNamespace(generate_content=fake_generate_content)
+        )
+        before_api = perf_monitor.get_metric_stats("ai_gemini_api_ms")
+        before_api_count = before_api.count if before_api else 0
+        before_fallback = perf_monitor.get_metric_stats("ai_model_fallback_ms")
+        before_fallback_count = before_fallback.count if before_fallback else 0
+        before_context = perf_monitor.get_metric_stats("ai_context_build_ms")
+        before_context_count = before_context.count if before_context else 0
+
+        fake_clients = {
+            "gemini": {
+                "client": fake_client,
+                "model": "primary-model",
+                "fallback_model": "fallback-model",
+            }
+        }
+        with patch("engine.brain.clients", fake_clients):
+            result = get_ai_response(
+                "test provider timing",
+                ai_provider="gemini",
+                include_history=False,
+                save_to_history=False,
+            )
+
+        self.assertEqual(result[0], "Ready sir.")
+        self.assertEqual(requested_models, ["primary-model", "fallback-model"])
+        after_api = perf_monitor.get_metric_stats("ai_gemini_api_ms")
+        after_fallback = perf_monitor.get_metric_stats("ai_model_fallback_ms")
+        after_context = perf_monitor.get_metric_stats("ai_context_build_ms")
+        self.assertEqual(after_api.count, before_api_count + 2)
+        self.assertEqual(after_fallback.count, before_fallback_count + 1)
+        self.assertEqual(after_context.count, before_context_count + 1)
+
+    def test_20_default_browser_preference_is_persisted_and_loaded_at_startup(self):
+        from engine.commands import (
+            _parse_default_browser_command,
+            conversation_manager,
+            process_command,
+        )
+        from engine.memory import memory
+        from engine.actions.conversation import ConversationManager
+
+        self.assertEqual(
+            _parse_default_browser_command("use default browser as brave"),
+            ("set", "brave"),
+        )
+        self.assertEqual(
+            _parse_default_browser_command("make Brave my default browser"),
+            ("set", "brave"),
+        )
+        self.assertEqual(
+            _parse_default_browser_command("what is my default browser"),
+            ("query", None),
+        )
+
+        with patch("engine.commands.memory.remember_fact", return_value=True) as save_fact, \
+             patch("engine.commands._fast_speak"), \
+             patch("engine.commands._record_turn"):
+            self.assertTrue(process_command("use default browser as brave"))
+        save_fact.assert_called_once_with("default_browser", "brave")
+        self.assertEqual(conversation_manager.default_browser, "brave")
+        self.assertEqual(conversation_manager.last_browser, "brave")
+
+        original_facts = memory.facts
+        try:
+            memory.facts = {"default_browser": "brave"}
+            restored = ConversationManager()
+            self.assertEqual(restored.default_browser, "brave")
+            self.assertEqual(restored.last_browser, "brave")
+            plan = restored.planner.plan(
+                "search for recursion",
+                context={"last_browser": restored.last_browser},
+            )
+            self.assertEqual(plan.platform, "brave")
+            self.assertEqual(plan.steps[0].parameters["application"], "Brave Browser")
+        finally:
+            memory.facts = original_facts
+
+    def test_21_folder_alias_normalization_targets_downloads_and_documents(self):
+        from engine.commands import process_command
+        from engine.local_router import USER_FOLDERS
+
+        with patch("engine.commands.open_directory_fast", return_value=(True, "Opening Downloads, sir.")) as open_dir, \
+             patch("engine.commands._fast_speak"), \
+             patch("engine.commands.memory.add_turn"):
+            self.assertTrue(process_command("open downloaders in file explorers"))
+        open_dir.assert_called_once_with(USER_FOLDERS["downloads"])
+
+        with patch("engine.commands.open_directory_fast", return_value=(True, "Opening Documents, sir.")) as open_dir, \
+             patch("engine.commands._fast_speak"), \
+             patch("engine.commands.memory.add_turn"):
+            self.assertTrue(process_command("open document section"))
+        open_dir.assert_called_once_with(USER_FOLDERS["documents"])
+
 if __name__ == "__main__":
     unittest.main()
