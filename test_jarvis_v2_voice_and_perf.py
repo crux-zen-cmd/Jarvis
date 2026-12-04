@@ -363,8 +363,7 @@ class TestJarvisV2RoutingContextAndPerf(unittest.TestCase):
             return_value=ActionPlan(intent="unknown", raw_command="unmatched test command")
         )
         planning_before = count("planning_ms")
-        with patch("engine.actions.conversation.ActionLogger.log_plan"), \\
-             patch("engine.activity.activity_tracker.emit"):
+        with patch("engine.actions.conversation.ActionLogger.log_plan"), patch("engine.activity.activity_tracker.emit"):
             manager._handle_new_command("unmatched test command")
         self.assertEqual(count("planning_ms"), planning_before + 1)
 
@@ -383,9 +382,7 @@ class TestJarvisV2RoutingContextAndPerf(unittest.TestCase):
         action_before = count("action_execution_ms")
         tool_before = count("tool_execution_ms")
         launch_before = count("app_launch_ms")
-        with patch("engine.actions.conversation.ActionLogger.log_step"), \\
-             patch("engine.activity.activity_tracker.emit"), \\
-             patch("engine.activity.activity_tracker.step_done"):
+        with patch("engine.actions.conversation.ActionLogger.log_step"), patch("engine.activity.activity_tracker.emit"), patch("engine.activity.activity_tracker.step_done"):
             manager._execute_safe_steps(plan)
         self.assertEqual(count("action_execution_ms"), action_before + 1)
         self.assertEqual(count("tool_execution_ms"), tool_before + 1)
