@@ -1,4 +1,5 @@
 name: JARVIS 2.0 Windows tests
+# CI retrigger: validate the latest test-branch commit
 
 on:
   push:
