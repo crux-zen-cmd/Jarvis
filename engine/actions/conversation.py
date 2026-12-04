@@ -5,6 +5,7 @@ Handles incomplete commands, follow-ups, contact ambiguity, confirmation, and ca
 
 from __future__ import annotations
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from enum import Enum
