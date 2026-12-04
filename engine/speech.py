@@ -253,17 +253,24 @@ def _recognize_hybrid(audio: sr.AudioData) -> str | None:
     t0 = time.perf_counter()
 
     # ── Stage 1: Local Offline Command Grammar ──────────────────────────────
+    local_started = time.perf_counter()
+    local_match = None
     try:
         from .local_stt import local_stt
         pcm_16k = audio.get_raw_data(convert_rate=16000, convert_width=2)
         local_match = local_stt.recognize_local_command(pcm_16k, sample_rate=16000)
-        if local_match:
-            ms = (time.perf_counter() - t0) * 1000.0
-            perf_monitor.record("stt_ms", ms)
-            print(f"[You]    {local_match}  [LOCAL STT: {ms:.1f} ms]")
-            return local_match
     except Exception:
         pass
+    finally:
+        perf_monitor.record(
+            "local_stt_ms", (time.perf_counter() - local_started) * 1000.0
+        )
+
+    if local_match:
+        ms = (time.perf_counter() - t0) * 1000.0
+        perf_monitor.record("stt_ms", ms)
+        print(f"[You]    {local_match}  [LOCAL STT: {ms:.1f} ms]")
+        return local_match
 
     # ── Stage 2: Concurrent Cloud STT First-Acceptable-Result Race ──────────
     print("[Jarvis] Recognising ...")
@@ -278,6 +285,7 @@ def _recognize_hybrid(audio: sr.AudioData) -> str | None:
     result_q: queue.Queue = queue.Queue()
     cancel_evt = threading.Event()
     active_count = 0
+    cloud_started = time.perf_counter()
 
     def _emit(provider: str, text: str | None) -> None:
         clean = text.lower().strip() if text and text.strip() else None
@@ -290,17 +298,23 @@ def _recognize_hybrid(audio: sr.AudioData) -> str | None:
         if cancel_evt.is_set() or not sarvam_client:
             _emit("sarvam", None)
             return
+        provider_started = time.perf_counter()
         try:
             wav_bytes = audio.get_wav_data(convert_rate=16000, convert_width=2)
             txt = sarvam_client.transcribe_wav_bytes(wav_bytes, language_code="en-IN", timeout=3.5)
             _emit("sarvam", txt)
         except Exception:
             _emit("sarvam", None)
+        finally:
+            perf_monitor.record(
+                "sarvam_stt_ms", (time.perf_counter() - provider_started) * 1000.0
+            )
 
     def _run_google(lang: str) -> None:
         if cancel_evt.is_set():
             _emit(f"google-{lang}", None)
             return
+        provider_started = time.perf_counter()
         try:
             rec = sr.Recognizer()
             rec.operation_timeout = 4.0
@@ -313,6 +327,9 @@ def _recognize_hybrid(audio: sr.AudioData) -> str | None:
             _emit(f"google-{lang}", None)
         except Exception:
             _emit(f"google-{lang}", None)
+        finally:
+            metric = "google_en_in_stt_ms" if lang == "en-IN" else "google_en_us_stt_ms"
+            perf_monitor.record(metric, (time.perf_counter() - provider_started) * 1000.0)
 
     tasks: list[threading.Thread] = []
     if sarvam_client:
@@ -335,6 +352,9 @@ def _recognize_hybrid(audio: sr.AudioData) -> str | None:
             finished += 1
             if kind == "ok" and text:
                 cancel_evt.set()
+                perf_monitor.record(
+                    "cloud_stt_ms", (time.perf_counter() - cloud_started) * 1000.0
+                )
                 ms = (time.perf_counter() - t0) * 1000.0
                 perf_monitor.record("stt_ms", ms)
                 tag = "SARVAM STT" if provider == "sarvam" else f"CLOUD STT ({provider})"
@@ -344,6 +364,9 @@ def _recognize_hybrid(audio: sr.AudioData) -> str | None:
             break
 
     cancel_evt.set()
+    perf_monitor.record(
+        "cloud_stt_ms", (time.perf_counter() - cloud_started) * 1000.0
+    )
     ms = (time.perf_counter() - t0) * 1000.0
     perf_monitor.record("stt_ms", ms)
     perf_monitor.increment("stt_failures")
