@@ -65,6 +65,27 @@ class TestJarvisV2WakeWordAndMic(unittest.TestCase):
         self.assertFalse(det.process_pcm_utterance(silent_pcm))
         self.assertFalse(det.process_pcm_utterance(too_short_pcm))
 
+    def test_wake_phrase_must_start_utterance_and_supports_punctuation(self):
+        from engine.wakeword import WAKE_PHRASES, WakeWordDetector
+
+        triggered = []
+        det = WakeWordDetector(on_wake=lambda cmd="": triggered.append(cmd))
+        det._is_running = True
+        det._is_paused = False
+
+        # A mention in the middle of a sentence must not activate the assistant.
+        self.assertFalse(det._dispatch_if_matched("I mentioned Jarvis in conversation"))
+        self.assertEqual(triggered, [])
+
+        # Generic "wake up" is intentionally not an activation phrase.
+        self.assertNotIn("wake up", WAKE_PHRASES)
+        self.assertFalse(det._dispatch_if_matched("wake up"))
+
+        # Punctuation and a command in the same utterance remain supported.
+        self.assertTrue(det._dispatch_if_matched("Hey Jarvis, open Chrome!"))
+        self.assertEqual(triggered, ["open chrome"])
+        self.assertIn("wake up jarvis", WAKE_PHRASES)
+
     def test_03_pause_from_wake_worker_does_not_wait_for_its_own_stream(self):
         from engine.wakeword import WakeWordDetector
 
