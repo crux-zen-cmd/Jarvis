@@ -30,7 +30,6 @@ WAKE_PHRASES: Set[str] = {
     "okay jarvis",
     "hello jarvis",
     "wake up jarvis",
-    "wake up",
     "activate jarvis",
 }
 
@@ -391,31 +390,34 @@ class WakeWordDetector:
         return self._dispatch_if_matched(text)
 
     def _dispatch_if_matched(self, text: str) -> bool:
-        matched = False
+        """Dispatch only when a wake phrase starts the recognized utterance."""
+        import re
+
+        # Normalize punctuation and spacing but preserve apostrophes so a
+        # possessive such as "Jarvis's" cannot accidentally match "jarvis".
+        normalized = re.sub(r"[^\\w\\s']", " ", str(text or "").casefold())
+        normalized = " ".join(normalized.split())
+
         matched_phrase = ""
         for phrase in sorted(WAKE_PHRASES, key=len, reverse=True):
-            if phrase in text or text.startswith(phrase):
-                matched = True
+            if normalized == phrase or normalized.startswith(phrase + " "):
                 matched_phrase = phrase
                 break
 
-        if not matched:
+        if not matched_phrase:
             perf_monitor.increment("false_wake_activations")
             return False
 
         self._last_trigger_ts = time.monotonic()
         perf_monitor.increment("wake_detections")
-        print(f"\n[Jarvis-WakeWord] Offline wake triggered by: '{text}'")
+        print(f"\\n[Jarvis-WakeWord] Offline wake triggered by: '{text}'")
 
-        trailing_command = ""
-        parts = text.split(matched_phrase, 1)
-        if len(parts) > 1 and parts[1].strip():
-            import re
-            trailing_command = re.sub(
-                r"^(?:please\s+|can\s+you\s+|could\s+you\s+|,\s*)+",
-                "",
-                parts[1].strip(),
-            ).strip()
+        trailing_command = normalized[len(matched_phrase):].strip()
+        trailing_command = re.sub(
+            r"^(?:please\\s+|can\\s+you\\s+|could\\s+you\\s+)+",
+            "",
+            trailing_command,
+        ).strip()
 
         self.pause()
         if self.on_wake:
