@@ -411,5 +411,45 @@ class TestJarvisV2RoutingContextAndPerf(unittest.TestCase):
         self.assertEqual(after.count, before_count + 1)
 
 
+    def test_13_local_stt_confidence_selection(self):
+        from engine.local_stt import LocalSpeechEngine
+
+        matches = [
+            ("open chrome", 1, 0.91),
+            ("open notepad", 1, 0.65),
+            ("unknown phrase", 0, 0.99),
+            ("open calculator", 1, 0.84),
+        ]
+        self.assertEqual(
+            LocalSpeechEngine._select_confident_match(matches, 0.72),
+            "open chrome",
+        )
+        self.assertIsNone(
+            LocalSpeechEngine._select_confident_match(matches[1:3], 0.72)
+        )
+
+    def test_14_local_stt_short_circuits_cloud_and_records_stage_latency(self):
+        from engine.speech import _recognize_hybrid
+        from engine.perf import perf_monitor
+
+        before_local = perf_monitor.get_metric_stats("local_stt_ms")
+        before_count = before_local.count if before_local else 0
+        before_cloud = perf_monitor.get_metric_stats("cloud_stt_ms")
+        before_cloud_count = before_cloud.count if before_cloud else 0
+        audio = sr.AudioData((np.ones(8000, dtype=np.int16) * 500).tobytes(), 16000, 2)
+
+        with patch(
+            "engine.local_stt.local_stt.recognize_local_command",
+            return_value="what is the time",
+        ) as local_mock, patch("engine.speech.sarvam_client", create=True) as unused_sarvam:
+            result = _recognize_hybrid(audio)
+
+        self.assertEqual(result, "what is the time")
+        local_mock.assert_called_once()
+        after_local = perf_monitor.get_metric_stats("local_stt_ms")
+        after_cloud = perf_monitor.get_metric_stats("cloud_stt_ms")
+        self.assertEqual(after_local.count, before_count + 1)
+        self.assertEqual(after_cloud.count if after_cloud else 0, before_cloud_count)
+
 if __name__ == "__main__":
     unittest.main()
