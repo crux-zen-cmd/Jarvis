@@ -593,7 +593,7 @@ class TestJarvisV2RoutingContextAndPerf(unittest.TestCase):
 
         responses = [
             RuntimeError("primary model temporarily unavailable"),
-            SimpleNamespace(text="Summary: Ready sir.\\nFull: Provider fallback completed."),
+            SimpleNamespace(text="Summary: Ready sir.\nFull: Provider fallback completed."),
         ]
         requested_models = []
 
