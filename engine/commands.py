@@ -1830,9 +1830,8 @@ def _process_command_impl(command: str, t_start: float) -> bool:
     print(f"\n[JARVIS DEEP RESPONSE]\n{full_response}\n")
     activity_tracker.finish_task(summary, success=True)
 
-    # Queue the concise summary without blocking command execution.
-    # The TTS worker preserves FIFO order after the "Thinking..." acknowledgement.
-    _fast_speak(summary)
+    # Keep the final answer synchronous so the continuous listen loop cannot cut it off.
+    speak(summary)
     if _gui_instance and hasattr(_gui_instance, "add_history_entry"):
         _gui_instance.add_history_entry("Jarvis", summary)
     return True
