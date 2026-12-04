@@ -712,7 +712,7 @@ class TestJarvisV2RoutingContextAndPerf(unittest.TestCase):
             return SimpleNamespace(
                 content=[
                     SimpleNamespace(
-                        text="Summary: Claude is active sir.\\nFull: The selected provider is Claude."
+                        text="Summary: Claude is active sir.\nFull: The selected provider is Claude."
                     )
                 ]
             )
