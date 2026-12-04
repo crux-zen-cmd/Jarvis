@@ -163,6 +163,8 @@ class TestJarvisV2STTRaceAndLocalSAPI(unittest.TestCase):
         fake_sarvam = MagicMock()
         fake_sarvam.is_configured = True
         fake_sarvam.transcribe_wav_bytes.side_effect = slow_sarvam
+        before_cloud = perf_monitor.get_metric_stats("cloud_stt_ms")
+        before_cloud_count = before_cloud.count if before_cloud else 0
 
         with patch("engine.local_stt.local_stt.recognize_local_command", return_value=None), \
              patch("engine.sarvam.sarvam_client", fake_sarvam), \
@@ -174,6 +176,9 @@ class TestJarvisV2STTRaceAndLocalSAPI(unittest.TestCase):
         self.assertEqual(res, "what is the time")
         # Must NOT block 2000ms waiting for Sarvam when Google finished in ~30ms!
         self.assertLess(elapsed_ms, 600.0)
+        after_cloud = perf_monitor.get_metric_stats("cloud_stt_ms")
+        self.assertIsNotNone(after_cloud)
+        self.assertEqual(after_cloud.count, before_cloud_count + 1)
 
     def test_06_parallel_stt_all_cloud_fail_gracefully(self):
         from engine.speech import _recognize_hybrid
@@ -441,10 +446,11 @@ class TestJarvisV2RoutingContextAndPerf(unittest.TestCase):
         with patch(
             "engine.local_stt.local_stt.recognize_local_command",
             return_value="what is the time",
-        ) as local_mock, patch("engine.speech.sarvam_client", create=True) as unused_sarvam:
+        ) as local_mock, patch("engine.speech.sr.Recognizer.recognize_google") as cloud_mock:
             result = _recognize_hybrid(audio)
 
         self.assertEqual(result, "what is the time")
+        cloud_mock.assert_not_called()
         local_mock.assert_called_once()
         after_local = perf_monitor.get_metric_stats("local_stt_ms")
         after_cloud = perf_monitor.get_metric_stats("cloud_stt_ms")
