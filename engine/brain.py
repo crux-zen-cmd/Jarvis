@@ -622,7 +622,7 @@ def get_ai_response(
             save_to_history=save_to_history,
         )
     finally:
-        perf_monitor.record("ai_response_ms", (time.perf_counter() - started) * 1000.0)
+        perf_monitor.record("ai_provider_ms", (time.perf_counter() - started) * 1000.0)
 
 
 def switch_ai_provider(provider: str) -> bool:

@@ -1822,16 +1822,17 @@ def _process_command_impl(command: str, t_start: float) -> bool:
     activity_tracker.emit("AI", "Querying AI brain + conversation memory...", "running")
     perf_monitor.increment("ai_routed")
     t_ai = time.perf_counter()
-    speak("Thinking...")
+    _fast_speak("Thinking...")
     summary, full_response = get_ai_response(cmd)
-    perf_monitor.record("ai_response_ms", (time.perf_counter() - t_ai) * 1000.0)
+    perf_monitor.record("ai_turn_ms", (time.perf_counter() - t_ai) * 1000.0)
 
     # Print the full response to console/GUI for reading
     print(f"\n[JARVIS DEEP RESPONSE]\n{full_response}\n")
     activity_tracker.finish_task(summary, success=True)
 
-    # Speak the concise summary
-    speak(summary)
+    # Queue the concise summary without blocking command execution.
+    # The TTS worker preserves FIFO order after the "Thinking..." acknowledgement.
+    _fast_speak(summary)
     if _gui_instance and hasattr(_gui_instance, "add_history_entry"):
         _gui_instance.add_history_entry("Jarvis", summary)
     return True

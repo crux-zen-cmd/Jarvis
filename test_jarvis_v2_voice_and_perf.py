@@ -261,8 +261,10 @@ class TestJarvisV2TTSQueueAndInterruption(unittest.TestCase):
             tts._edge_available = False  # Deterministic offline SAPI mock test
             spoken_order = []
 
-            def fake_sapi(text, item_epoch):
+            def fake_sapi(text, item_epoch, on_started=None):
                 spoken_order.append(text)
+                if on_started:
+                    on_started()
                 # Simulate slow utterance to test interrupt() cancellation of subsequent queued items
                 for _ in range(25):
                     if item_epoch != tts._epoch or tts._interrupt_event.is_set():
@@ -403,18 +405,22 @@ class TestJarvisV2RoutingContextAndPerf(unittest.TestCase):
             manager.process_turn("open chrome")
         self.assertEqual(count("routing_ms"), routing_before + 1)
 
-    def test_12_ai_response_latency_metric(self):
+    def test_12_ai_provider_latency_metric(self):
         from engine.brain import get_ai_response
         from engine.perf import perf_monitor
 
-        before = perf_monitor.get_metric_stats("ai_response_ms")
+        before = perf_monitor.get_metric_stats("ai_provider_ms")
         before_count = before.count if before else 0
+        legacy_before = perf_monitor.get_metric_stats("ai_response_ms")
+        legacy_count = legacy_before.count if legacy_before else 0
         with patch("engine.brain._get_ai_response_impl", return_value=("Ready sir.", "Ready sir.")):
             result = get_ai_response("test prompt", ai_provider="gemini")
         self.assertEqual(result, ("Ready sir.", "Ready sir."))
-        after = perf_monitor.get_metric_stats("ai_response_ms")
+        after = perf_monitor.get_metric_stats("ai_provider_ms")
         self.assertIsNotNone(after)
         self.assertEqual(after.count, before_count + 1)
+        legacy_after = perf_monitor.get_metric_stats("ai_response_ms")
+        self.assertEqual(legacy_after.count if legacy_after else 0, legacy_count)
 
 
     def test_13_local_stt_confidence_selection(self):
@@ -457,6 +463,123 @@ class TestJarvisV2RoutingContextAndPerf(unittest.TestCase):
         after_cloud = perf_monitor.get_metric_stats("cloud_stt_ms")
         self.assertEqual(after_local.count, before_count + 1)
         self.assertEqual(after_cloud.count if after_cloud else 0, before_cloud_count)
+
+
+    def test_15_ai_fallback_queues_acknowledgements_and_records_turn_latency(self):
+        from engine.commands import process_command
+        from engine.perf import perf_monitor
+
+        before = perf_monitor.get_metric_stats("ai_turn_ms")
+        before_count = before.count if before else 0
+        with patch("engine.commands.get_ai_response", return_value=("Summary sir.", "Full response.")), \
+             patch("engine.commands.speak") as mock_speak, \
+             patch("engine.commands.activity_tracker.emit"), \
+             patch("engine.commands.activity_tracker.finish_task"), \
+             patch("engine.commands.memory.add_turn"), \
+             patch("builtins.print"):
+            self.assertTrue(process_command("Explain quantum computing"))
+
+        self.assertEqual([call.args[0] for call in mock_speak.call_args_list], [
+            "Thinking...", "Summary sir."
+        ])
+        after = perf_monitor.get_metric_stats("ai_turn_ms")
+        self.assertIsNotNone(after)
+        self.assertEqual(after.count, before_count + 1)
+
+    def test_16_tts_records_queue_wait_and_first_audio_start(self):
+        from engine.neural_tts import NeuralTTS
+        from engine.perf import perf_monitor
+
+        tmp_cache = tempfile.mkdtemp()
+        tts = NeuralTTS(cache_dir=tmp_cache)
+        try:
+            tts._edge_available = False
+            before_queue = perf_monitor.get_metric_stats("tts_queue_wait_ms")
+            before_queue_count = before_queue.count if before_queue else 0
+            before_first = perf_monitor.get_metric_stats("tts_first_audio_ms")
+            before_first_count = before_first.count if before_first else 0
+
+            def fake_sapi(text, item_epoch, on_started=None):
+                if on_started:
+                    on_started()
+                return True
+
+            with patch.object(tts, "_fallback_sapi_speak", side_effect=fake_sapi):
+                tts.speak_async("Quick acknowledgement", prefer_offline=True)
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    current = perf_monitor.get_metric_stats("tts_first_audio_ms")
+                    current_count = current.count if current else 0
+                    if current_count >= before_first_count + 1 and tts.queue_size == 0 and not tts.is_speaking:
+                        break
+                    time.sleep(0.01)
+
+            after_queue = perf_monitor.get_metric_stats("tts_queue_wait_ms")
+            after_first = perf_monitor.get_metric_stats("tts_first_audio_ms")
+            self.assertIsNotNone(after_queue)
+            self.assertIsNotNone(after_first)
+            self.assertEqual(after_queue.count, before_queue_count + 1)
+            self.assertEqual(after_first.count, before_first_count + 1)
+        finally:
+            tts.shutdown()
+            shutil.rmtree(tmp_cache, ignore_errors=True)
+
+    def test_17_streaming_vad_records_onset_and_utterance_latency(self):
+        from engine.speech import _listen_streaming_vad
+        from engine.perf import perf_monitor
+
+        class FakeRawInputStream:
+            def __init__(self, **kwargs):
+                silence = np.zeros(480, dtype=np.int16).tobytes()
+                tone = (
+                    np.sin(2 * np.pi * 220 * np.arange(480) / 16000.0) * 4000
+                ).astype(np.int16).tobytes()
+                self.frames = [silence] * 4 + [tone] * 6 + [silence] * 25
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self, _frame_samples):
+                if self.frames:
+                    return self.frames.pop(0), False
+                return np.zeros(480, dtype=np.int16).tobytes(), False
+
+        before_onset = perf_monitor.get_metric_stats("voice_onset_wait_ms")
+        before_onset_count = before_onset.count if before_onset else 0
+        before_utterance = perf_monitor.get_metric_stats("speech_utterance_ms")
+        before_utterance_count = before_utterance.count if before_utterance else 0
+
+        with patch("sounddevice.RawInputStream", FakeRawInputStream), \
+             patch("engine.speech._get_working_mic", return_value=None), \
+             patch("engine.mic.SoundDeviceMicrophone._get_best_input_device", return_value=None):
+            audio = _listen_streaming_vad(timeout=1, phrase_time_limit=5)
+
+        self.assertIsNotNone(audio)
+        after_onset = perf_monitor.get_metric_stats("voice_onset_wait_ms")
+        after_utterance = perf_monitor.get_metric_stats("speech_utterance_ms")
+        self.assertIsNotNone(after_onset)
+        self.assertIsNotNone(after_utterance)
+        self.assertEqual(after_onset.count, before_onset_count + 1)
+        self.assertEqual(after_utterance.count, before_utterance_count + 1)
+
+    def test_18_listen_does_not_run_second_timeout_after_vad_silence(self):
+        from engine.speech import listen
+        from engine.perf import perf_monitor
+
+        before = perf_monitor.get_metric_stats("voice_capture_ms")
+        before_count = before.count if before else 0
+
+        with patch("engine.speech._listen_streaming_vad", return_value=False), \
+             patch("engine.speech._get_working_mic") as mic_fallback:
+            self.assertIsNone(listen(timeout=0.01, phrase_time_limit=1))
+
+        mic_fallback.assert_not_called()
+        after = perf_monitor.get_metric_stats("voice_capture_ms")
+        self.assertIsNotNone(after)
+        self.assertEqual(after.count, before_count + 1)
 
 if __name__ == "__main__":
     unittest.main()

@@ -18,7 +18,7 @@ import os
 import queue
 import threading
 import time
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 from .perf import perf_monitor
 
@@ -209,7 +209,12 @@ class NeuralTTS:
         h = hashlib.md5(f"{self.voice}:{text}".encode("utf-8")).hexdigest()
         return os.path.join(self.cache_dir, f"{h}.mp3")
 
-    def _fallback_sapi_speak(self, text: str, item_epoch: int) -> bool:
+    def _fallback_sapi_speak(
+        self,
+        text: str,
+        item_epoch: int,
+        on_started: Optional[Callable[[], None]] = None,
+    ) -> bool:
         """Instant offline Windows SAPI5 synthesis supporting sub-20ms interruption."""
         try:
             if self._sapi_voice is None:
@@ -218,6 +223,8 @@ class NeuralTTS:
                 self._sapi_voice.Rate = 1
             # SVSFlagsAsync = 1 | SVSFPurgeBeforeSpeak = 2
             self._sapi_voice.Speak(text, 3)
+            if on_started:
+                on_started()
             while True:
                 if self._shutdown_flag or item_epoch != self._epoch or self._interrupt_event.is_set():
                     try:
@@ -235,13 +242,21 @@ class NeuralTTS:
                     self._sapi_engine = pyttsx3.init("sapi5")
                     self._sapi_engine.setProperty("rate", 175)
                 self._sapi_engine.say(text)
+                if on_started:
+                    on_started()
                 self._sapi_engine.runAndWait()
                 return True
             except Exception as e:
                 logger.warning("SAPI5 fallback failed: %s", e)
                 return False
 
-    def _play_audio_interruptible(self, audio_path: str, media_type: str, item_epoch: int) -> bool:
+    def _play_audio_interruptible(
+        self,
+        audio_path: str,
+        media_type: str,
+        item_epoch: int,
+        on_started: Optional[Callable[[], None]] = None,
+    ) -> bool:
         """Play MP3 or WAV via Windows winmm MCI asynchronously with 15ms interrupt polling."""
         if not self._winmm or not os.path.exists(audio_path):
             return False
@@ -262,6 +277,8 @@ class NeuralTTS:
             ret_play = self._winmm.mciSendStringW(f"play {alias}", None, 0, 0)
             if ret_play != 0:
                 return False
+            if on_started:
+                on_started()
 
             status_buf = ctypes.create_unicode_buffer(64)
             while not self._shutdown_flag and item_epoch == self._epoch and not self._interrupt_event.is_set():
@@ -317,6 +334,9 @@ class NeuralTTS:
                     break
 
                 epoch, clean_text, prefer_offline, done_evt, enqueued_ts = item
+                perf_monitor.record(
+                    "tts_queue_wait_ms", (time.perf_counter() - enqueued_ts) * 1000.0
+                )
                 try:
                     # Skip stale utterances cancelled before their turn
                     if epoch != self._epoch or self._shutdown_flag:
@@ -351,20 +371,23 @@ class NeuralTTS:
                             except Exception:
                                 pass
                         if epoch == self._epoch and os.path.exists(wav_cache) and os.path.getsize(wav_cache) > 0:
-                            _mark_first_audio()
-                            if self._play_audio_interruptible(wav_cache, "waveaudio", epoch):
+                            if self._play_audio_interruptible(
+                                wav_cache, "waveaudio", epoch, on_started=_mark_first_audio
+                            ):
                                 continue
 
                     # 2. Cached Edge-TTS MP3 exists -> instant zero-network neural playback
                     if os.path.exists(cache_file) and os.path.getsize(cache_file) > 0:
-                        _mark_first_audio()
-                        if self._play_audio_interruptible(cache_file, "mpegvideo", epoch):
+                        if self._play_audio_interruptible(
+                            cache_file, "mpegvideo", epoch, on_started=_mark_first_audio
+                        ):
                             continue
 
                     # 3. Immediate offline acknowledgement for snappy short responses (zero cloud wait!)
                     if prefer_offline and len(clean_text) <= 85:
-                        _mark_first_audio()
-                        self._fallback_sapi_speak(clean_text, epoch)
+                        self._fallback_sapi_speak(
+                            clean_text, epoch, on_started=_mark_first_audio
+                        )
                         # Cache neural version in background for next repeat use
                         continue
 
@@ -373,23 +396,35 @@ class NeuralTTS:
                     if self._edge_available and epoch == self._epoch:
                         try:
                             temp_file = cache_file + f".tmp_{os.getpid()}.mp3"
-                            ok = loop.run_until_complete(
-                                asyncio.wait_for(self._generate_audio_async(clean_text, temp_file), timeout=6.0)
-                            )
+                            generation_started = time.perf_counter()
+                            try:
+                                ok = loop.run_until_complete(
+                                    asyncio.wait_for(
+                                        self._generate_audio_async(clean_text, temp_file),
+                                        timeout=6.0,
+                                    )
+                                )
+                            finally:
+                                perf_monitor.record(
+                                    "tts_generation_ms",
+                                    (time.perf_counter() - generation_started) * 1000.0,
+                                )
                             if ok and os.path.exists(temp_file) and epoch == self._epoch:
                                 try:
                                     os.replace(temp_file, cache_file)
                                 except Exception:
                                     cache_file = temp_file
-                                _mark_first_audio()
-                                played = self._play_audio_interruptible(cache_file, "mpegvideo", epoch)
+                                played = self._play_audio_interruptible(
+                                    cache_file, "mpegvideo", epoch, on_started=_mark_first_audio
+                                )
                         except Exception:
                             played = False
 
                     # 5. Seamless offline SAPI5 fallback if offline or interrupted
                     if not played and epoch == self._epoch and not self._interrupt_event.is_set():
-                        _mark_first_audio()
-                        self._fallback_sapi_speak(clean_text, epoch)
+                        self._fallback_sapi_speak(
+                            clean_text, epoch, on_started=_mark_first_audio
+                        )
                 finally:
                     if not self._interrupt_event.is_set():
                         self._speaking_until = time.monotonic() + 0.25

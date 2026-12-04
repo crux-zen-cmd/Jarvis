@@ -24,6 +24,10 @@ except ImportError:
 TRACKED_METRICS = (
     "wake_word_ms",
     "voice_capture_ms",
+    "voice_onset_wait_ms",
+    "speech_utterance_ms",
+    "voice_no_speech_timeout_ms",
+    "voice_fallback_ms",
     "stt_ms",
     "local_stt_ms",
     "cloud_stt_ms",
@@ -35,7 +39,10 @@ TRACKED_METRICS = (
     "action_execution_ms",
     "tool_execution_ms",
     "app_launch_ms",
-    "ai_response_ms",
+    "ai_provider_ms",
+    "ai_turn_ms",
+    "tts_queue_wait_ms",
+    "tts_generation_ms",
     "tts_first_audio_ms",
     "total_command_ms",
 )

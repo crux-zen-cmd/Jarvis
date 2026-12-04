@@ -136,7 +136,9 @@ def _audio_has_energy(audio: sr.AudioData, min_peak: int = 8) -> bool:
         return True
 
 
-def _listen_streaming_vad(timeout: int = 8, phrase_time_limit: int = 25) -> sr.AudioData | None:
+def _listen_streaming_vad(
+    timeout: int = 8, phrase_time_limit: int = 25
+) -> sr.AudioData | None | bool:
     """
     Real-time frame-level DSP pipeline (mirrors CV sliding-window detectors):
     - 16 kHz mono int16 at 30 ms frames (480 samples/frame)
@@ -151,6 +153,7 @@ def _listen_streaming_vad(timeout: int = 8, phrase_time_limit: int = 25) -> sr.A
         import time
         import sounddevice as sd
         import numpy as np
+        from .perf import perf_monitor
 
         sample_rate = 16000
         frame_samples = 480  # 30 ms
@@ -210,12 +213,19 @@ def _listen_streaming_vad(timeout: int = 8, phrase_time_limit: int = 25) -> sr.A
                         if onset_streak >= 2:  # 60 ms confirmed voice onset
                             has_speech = True
                             speech_start_time = time.perf_counter()
+                            perf_monitor.record(
+                                "voice_onset_wait_ms",
+                                (speech_start_time - start_time) * 1000.0,
+                            )
                             speech_frames.extend(pre_roll)
                             silence_sec = 0.0
                     else:
                         onset_streak = 0
                         if elapsed >= timeout:
-                            return None
+                            perf_monitor.record("voice_no_speech_timeout_ms", elapsed * 1000.0)
+                            # False distinguishes an expected silence timeout from a backend
+                            # failure (None), so listen() does not wait through a second timeout.
+                            return False
                 else:
                     speech_frames.append(raw_bytes)
                     spoken_dur = time.perf_counter() - speech_start_time
@@ -231,6 +241,11 @@ def _listen_streaming_vad(timeout: int = 8, phrase_time_limit: int = 25) -> sr.A
                     if spoken_dur >= phrase_time_limit:
                         break
 
+        if has_speech and speech_start_time:
+            perf_monitor.record(
+                "speech_utterance_ms",
+                (time.perf_counter() - speech_start_time) * 1000.0,
+            )
         if not speech_frames:
             return None
         return sr.AudioData(b"".join(speech_frames), sample_rate, 2)
@@ -395,23 +410,40 @@ def listen(timeout: int = 8, phrase_time_limit: int = 25) -> str | None:
     # Primary: Frame-level DSP Streaming VAD (fastest + pre-roll ring buffer)
     audio = _listen_streaming_vad(timeout=timeout, phrase_time_limit=phrase_time_limit)
 
+    # A normal no-speech timeout is a completed listening attempt, not a backend
+    # failure. Do not restart the same timeout through the secondary microphone API.
+    if audio is False:
+        perf_monitor.record("voice_capture_ms", (time.perf_counter() - t_cap) * 1000.0)
+        return None
+
     # Secondary: SpeechRecognition AudioSource fallback if streaming failed due to driver quirk
     if audio is None:
-        mic_idx = _get_working_mic()
-        _calibrate_ambient_once(mic_idx)
-        if _recognizer.energy_threshold < 60:
-            _recognizer.energy_threshold = 80
+        fallback_started = time.perf_counter()
         try:
-            with get_microphone(device_index=mic_idx) as source:
-                audio = _recognizer.listen(
-                    source, timeout=timeout, phrase_time_limit=phrase_time_limit
+            mic_idx = _get_working_mic()
+            _calibrate_ambient_once(mic_idx)
+            if _recognizer.energy_threshold < 60:
+                _recognizer.energy_threshold = 80
+            try:
+                with get_microphone(device_index=mic_idx) as source:
+                    audio = _recognizer.listen(
+                        source, timeout=timeout, phrase_time_limit=phrase_time_limit
+                    )
+            except sr.WaitTimeoutError:
+                print("[Jarvis-Mic] No speech detected (fallback timeout)")
+                perf_monitor.record(
+                    "voice_capture_ms", (time.perf_counter() - t_cap) * 1000.0
                 )
-        except sr.WaitTimeoutError:
-            print("[Jarvis-Mic] No speech detected (timeout)")
-            return None
-        except Exception as e:
-            print(f"[Jarvis-Mic] Primary mic failed: {e}")
-            audio = _listen_with_sounddevice(timeout=timeout, phrase_time_limit=phrase_time_limit)
+                return None
+            except Exception as e:
+                print(f"[Jarvis-Mic] Primary mic failed: {e}")
+                audio = _listen_with_sounddevice(
+                    timeout=timeout, phrase_time_limit=phrase_time_limit
+                )
+        finally:
+            perf_monitor.record(
+                "voice_fallback_ms", (time.perf_counter() - fallback_started) * 1000.0
+            )
 
     perf_monitor.record("voice_capture_ms", (time.perf_counter() - t_cap) * 1000.0)
 
