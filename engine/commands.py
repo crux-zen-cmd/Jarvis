@@ -457,7 +457,12 @@ def _process_command_impl(command: str, t_start: float) -> bool:
             _gui_instance.set_status(resp.status_text)
         activity_tracker.finish_task(resp.status_text or resp.spoken_text, success=True)
         _record_turn(command, resp.spoken_text, provider="action_engine")
-        speak(resp.spoken_text)
+        if resp.state == DialogState.IDLE:
+            _fast_speak(resp.spoken_text)
+        else:
+            # Keep prompts synchronous so follow-up listening starts only after
+            # the user has heard the question or confirmation request.
+            speak(resp.spoken_text)
         return True
 
     # ── 2. Universal Action Engine Routing ────────────────────────────────
@@ -470,7 +475,12 @@ def _process_command_impl(command: str, t_start: float) -> bool:
             _gui_instance.set_status(resp.status_text)
         activity_tracker.finish_task(resp.status_text or resp.spoken_text, success=True)
         _record_turn(command, resp.spoken_text, provider="action_engine")
-        speak(resp.spoken_text)
+        if resp.state == DialogState.IDLE:
+            _fast_speak(resp.spoken_text)
+        else:
+            # Keep prompts synchronous so follow-up listening starts only after
+            # the user has heard the question or confirmation request.
+            speak(resp.spoken_text)
         return True
 
     # ── Pause / Exit / Stop Listening (keeps Jarvis window & wake word alive) ─
