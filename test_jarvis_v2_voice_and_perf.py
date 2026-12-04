@@ -144,6 +144,7 @@ class TestJarvisV2STTRaceAndLocalSAPI(unittest.TestCase):
 
     def test_05_parallel_stt_fast_google_beats_slow_sarvam(self):
         from engine.speech import _recognize_hybrid
+        from engine.perf import perf_monitor
 
         # Build dummy 0.5s AudioData
         pcm = (np.ones(8000, dtype=np.int16) * 500).tobytes()
