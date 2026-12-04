@@ -356,6 +356,44 @@ def _process_command_impl(command: str, t_start: float) -> bool:
         _record_turn(command, msg, provider="system")
         return True
 
+    # Explicit provider changes must be handled before the broad AI fallback.
+    provider_match = re.fullmatch(
+        r"(?:switch\s+ai\s+to|switch\s+to|use)\s+(?:the\s+)?"
+        r"(claude|chatgpt|gemini|sarvam)(?:\s+ai)?",
+        cmd.rstrip(".?!"),
+    )
+    if provider_match:
+        ai_name = provider_match.group(1)
+        if switch_ai_provider(ai_name):
+            msg = f"Switched to {ai_name.title()} sir."
+        else:
+            msg = f"Sorry sir, {ai_name.title()} is not available."
+        _fast_speak(msg)
+        _record_turn(command, msg, provider="system")
+        return True
+
+    # A bare "WhatsApp" command opens the application; it does not start a message.
+    if cmd.rstrip(".?!") == "whatsapp":
+        resolved = local_app_index.resolve_app("whatsapp")
+        if resolved and local_app_index.launch_target(resolved[1]):
+            msg = "Opening WhatsApp, sir."
+        else:
+            msg = "I couldn't locate WhatsApp on this computer, sir."
+        _fast_speak(msg)
+        _record_turn(command, msg, provider="system")
+        return True
+
+    # Deletion is a separate UI action. Never reinterpret a delete/unsend request
+    # as a new outbound message through the AI tool layer.
+    if re.search(r"\b(?:delete|unsend|remove)\b", cmd) and re.search(r"\bmessages?\b", cmd):
+        msg = (
+            "I won't send a new message. Verified WhatsApp message deletion is not "
+            "implemented yet; please use the message options in WhatsApp for now."
+        )
+        _fast_speak(msg)
+        _record_turn(command, msg, provider="system")
+        return True
+
     # ════════════════════════════════════════════════════════════════════════
     # PRIORITY 0: COMPUTER VISION STUDY FOCUS SESSION (Camera Only On-Demand)
     # ════════════════════════════════════════════════════════════════════════
@@ -761,7 +799,10 @@ def _process_command_impl(command: str, t_start: float) -> bool:
             _fast_speak(f"Could not press {key}: {e}")
         return True
 
-    if cmd in ("open default browser", "launch default browser"):
+    if re.fullmatch(
+        r"(?:open|launch)\s+(?:(?:my|the)\s+)?default browser",
+        cmd.rstrip(".?!"),
+    ):
         browser = (
             memory.facts.get("default_browser")
             or conversation_manager.default_browser

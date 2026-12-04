@@ -345,8 +345,46 @@ class ConversationManager:
             state=self.state,
         )
 
+    def _reparse_compound_message_followup(self, raw_text: str) -> Optional[ConversationResponse]:
+        """Re-parse a complete send-message command spoken during a follow-up."""
+        candidate = self.planner.plan(
+            raw_text,
+            context={
+                "last_recipient": self.last_recipient,
+                "last_browser": self.last_browser,
+                "last_search_query": self.last_search_query,
+            },
+        )
+        if candidate.intent == "send_message" and candidate.recipient and candidate.message:
+            self.pending_plan = candidate
+            self.last_recipient = candidate.recipient
+            return self._check_contact_and_proceed(candidate)
+
+        normalized = " ".join(raw_text.lower().strip().rstrip(".?!").split())
+        full_command_prefixes = (
+            "send message to ",
+            "send a message to ",
+            "send whatsapp message to ",
+            "send a whatsapp message to ",
+        )
+        if normalized.startswith(full_command_prefixes):
+            return ConversationResponse(
+                spoken_text=(
+                    "I heard a complete message request, but couldn't separate the contact "
+                    "from the message. Please say: send message to the contact saying the message."
+                ),
+                status_text="Awaiting Message Details...",
+                plan=self.pending_plan,
+                state=self.state,
+            )
+        return None
+
     def _handle_recipient_followup(self, recipient_text: str) -> ConversationResponse:
         """User answered 'Who do you want to message sir?'."""
+        reparsed = self._reparse_compound_message_followup(recipient_text)
+        if reparsed is not None:
+            return reparsed
+
         if not self.pending_plan:
             self.reset()
             return self._handle_new_command(recipient_text)
@@ -398,6 +436,10 @@ class ConversationManager:
 
     def _handle_message_followup(self, message_text: str) -> ConversationResponse:
         """User answered 'What should I tell Rahul?' or email body prompt."""
+        reparsed = self._reparse_compound_message_followup(message_text)
+        if reparsed is not None:
+            return reparsed
+
         if not self.pending_plan:
             self.reset()
             return self._handle_new_command(message_text)
@@ -574,8 +616,12 @@ class ConversationManager:
             )
 
         plan = self.pending_plan
+        # High-risk actions require a standalone affirmative, not a long sentence
+        # that merely contains words such as "okay" or "send it".
+        normalized_confirmation = re.sub(r"[^a-z0-9']+", " ", clean.lower())
+        normalized_confirmation = " ".join(normalized_confirmation.split())
 
-        if any(w in clean for w in self.CONFIRMATION_POSITIVE):
+        if normalized_confirmation in self.CONFIRMATION_POSITIVE:
             recipient = plan.recipient or "someone"
             platform = plan.platform or "whatsapp"
             dry_run = getattr(self.config, "dry_run", False)
@@ -668,7 +714,7 @@ class ConversationManager:
                     is_complete=False,
                 )
 
-        elif any(w in clean for w in self.CONFIRMATION_NEGATIVE):
+        elif normalized_confirmation in self.CONFIRMATION_NEGATIVE:
             self.reset()
             return ConversationResponse(
                 spoken_text="Cancelled. I won't send it sir.",
@@ -680,7 +726,7 @@ class ConversationManager:
 
         # Neither yes nor no
         return ConversationResponse(
-            spoken_text="Please say 'Yes' to send or 'Cancel' to abort.",
+            spoken_text="For safety, reply only 'Yes' to confirm or 'Cancel' to abort.",
             status_text="Awaiting Confirmation...",
             plan=plan,
             state=self.state,

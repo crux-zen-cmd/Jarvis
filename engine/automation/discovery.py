@@ -36,6 +36,8 @@ class ApplicationDiscovery:
         "code": "code",
         "chrome": "chrome",
         "google chrome": "chrome",
+        "brave": "brave",
+        "brave browser": "brave",
         "edge": "msedge",
         "microsoft edge": "msedge",
         "ms edge": "msedge",
@@ -68,6 +70,7 @@ class ApplicationDiscovery:
     # Expected process binary names for running/closing checks
     PROCESS_MAPPING: dict[str, list[str]] = {
         "chrome": ["chrome.exe"],
+        "brave": ["brave.exe"],
         "msedge": ["msedge.exe"],
         "code": ["code.exe"],
         "whatsapp": ["whatsapp.exe", "whatsappdesktop.exe", "whatsapp.root.exe"],
@@ -248,6 +251,10 @@ class ApplicationDiscovery:
                 r"C:\Program Files\Google\Chrome\Application\chrome.exe",
                 r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
                 os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
+            ],
+            "brave": [
+                os.path.expandvars(r"%LOCALAPPDATA%\BraveSoftware\Brave-Browser\Application\brave.exe"),
+                r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
             ],
             "code": [
                 os.path.expandvars(r"%LOCALAPPDATA%\Programs\Microsoft VS Code\Code.exe"),

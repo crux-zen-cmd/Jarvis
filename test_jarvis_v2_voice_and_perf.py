@@ -744,5 +744,140 @@ class TestJarvisV2RoutingContextAndPerf(unittest.TestCase):
         self.assertIsNotNone(after)
         self.assertEqual(after.count, before_count + 1)
 
+
+    def test_23_confirmation_requires_a_standalone_yes(self):
+        from engine.actions.conversation import ConversationManager, DialogState
+        from engine.actions.types import ActionPlan
+
+        manager = ConversationManager()
+        manager.state = DialogState.AWAITING_CONFIRMATION
+        manager.pending_plan = ActionPlan(
+            intent="send_message",
+            platform="whatsapp",
+            recipient="Rohit Dhangar",
+            message="We are eating today.",
+            requires_confirmation=True,
+        )
+
+        send_tool = MagicMock()
+        with patch.object(manager.registry, "get", return_value=send_tool):
+            response = manager.process_turn(
+                "I don't know how you found that contact, but okay, send it. I want to see what you send."
+            )
+            send_tool.execute.assert_not_called()
+            self.assertEqual(response.state, DialogState.AWAITING_CONFIRMATION)
+
+            response = manager.process_turn("yes.")
+            send_tool.execute.assert_called_once()
+            self.assertEqual(response.state, DialogState.IDLE)
+
+    def test_24_complete_message_command_during_followup_is_reparsed(self):
+        from engine.actions.conversation import ConversationManager, DialogState, ConversationResponse
+        from engine.actions.types import ActionPlan
+
+        manager = ConversationManager()
+        manager.state = DialogState.AWAITING_MESSAGE
+        manager.pending_plan = ActionPlan(
+            intent="send_message",
+            platform="whatsapp",
+            recipient="Wrong Previous Recipient",
+            requires_confirmation=True,
+        )
+        expected_response = ConversationResponse(
+            spoken_text="Ready for confirmation.",
+            status_text="Awaiting Confirmation",
+            state=DialogState.AWAITING_CONFIRMATION,
+        )
+        with patch.object(
+            manager,
+            "_check_contact_and_proceed",
+            return_value=expected_response,
+        ) as check:
+            response = manager.process_turn(
+                "send message to Rohit Dhangar that we are eating today."
+            )
+
+        self.assertIs(response, expected_response)
+        check.assert_called_once()
+        new_plan = check.call_args.args[0]
+        self.assertEqual(new_plan.recipient, "Rohit Dhangar")
+        self.assertEqual(new_plan.message, "we are eating today")
+
+    def test_25_ambiguous_compound_recipient_is_not_saved_as_contact(self):
+        from engine.actions.conversation import ConversationManager, DialogState
+        from engine.actions.types import ActionPlan
+
+        manager = ConversationManager()
+        manager.state = DialogState.AWAITING_RECIPIENT
+        original_plan = ActionPlan(
+            intent="send_message",
+            platform="whatsapp",
+            requires_confirmation=True,
+        )
+        manager.pending_plan = original_plan
+
+        response = manager.process_turn(
+            "send message to Rohit Dhangar when we are eating today."
+        )
+
+        self.assertEqual(response.state, DialogState.AWAITING_RECIPIENT)
+        self.assertIs(manager.pending_plan, original_plan)
+        self.assertIsNone(original_plan.recipient)
+        self.assertIn("couldn't separate", response.spoken_text.lower())
+
+    def test_26_provider_switch_command_is_routed_before_ai_fallback(self):
+        from engine.commands import process_command
+
+        with patch("engine.commands.switch_ai_provider", return_value=True) as switch, \
+             patch("engine.commands._fast_speak"), \
+             patch("engine.commands._record_turn"), \
+             patch("engine.commands.get_ai_response") as ai:
+            self.assertTrue(process_command("switch ai to claude."))
+        switch.assert_called_once_with("claude")
+        ai.assert_not_called()
+
+    def test_27_open_my_default_browser_uses_saved_browser(self):
+        from engine.commands import process_command
+
+        with patch.dict("engine.commands.memory.facts", {"default_browser": "brave"}), \
+             patch("engine.commands.local_app_index.resolve_app", return_value=("brave", "brave.exe")) as resolve, \
+             patch("engine.commands.local_app_index.launch_target", return_value=True) as launch, \
+             patch("engine.commands._fast_speak"), \
+             patch("engine.commands._record_turn"):
+            self.assertTrue(process_command("open my default browser."))
+        resolve.assert_called_once_with("brave")
+        launch.assert_called_once_with("brave.exe")
+
+    def test_28_brave_browser_name_resolves_through_windows_discovery(self):
+        from engine.automation.discovery import ApplicationDiscovery
+
+        self.assertEqual(ApplicationDiscovery.normalize_app_name("Brave Browser"), "brave")
+        self.assertEqual(ApplicationDiscovery.get_expected_processes("brave"), ["brave.exe"])
+
+    def test_29_whatsapp_delete_request_never_becomes_a_new_message(self):
+        from engine.commands import process_command
+
+        with patch("engine.commands._fast_speak"), \
+             patch("engine.commands._record_turn"), \
+             patch("engine.commands.get_ai_response") as ai, \
+             patch("engine.brain.send_whatsapp_message_tool") as whatsapp_tool:
+            self.assertTrue(process_command("okay, delete that previous message."))
+        ai.assert_not_called()
+        whatsapp_tool.assert_not_called()
+
+    def test_30_bare_whatsapp_command_only_opens_the_app(self):
+        from engine.commands import process_command
+
+        with patch("engine.commands.local_app_index.resolve_app", return_value=("WhatsApp", "whatsapp:")) as resolve, \
+             patch("engine.commands.local_app_index.launch_target", return_value=True) as launch, \
+             patch("engine.commands._fast_speak"), \
+             patch("engine.commands._record_turn"), \
+             patch("engine.commands.get_ai_response") as ai:
+            self.assertTrue(process_command("whatsapp."))
+        resolve.assert_called_once_with("whatsapp")
+        launch.assert_called_once_with("whatsapp:")
+        ai.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
