@@ -411,7 +411,7 @@ def get_vision_response(image, prompt: str = "Describe everything visible on thi
 
 def _get_ai_response_impl(
     prompt: str,
-    ai_provider: str = DEFAULT_AI,
+    ai_provider: str | None = None,
     include_history: bool = True,
     save_to_history: bool = True,
 ) -> tuple[str, str]:
@@ -420,6 +420,7 @@ def _get_ai_response_impl(
     Returns a tuple of (short_summary, full_response).
     """
     from .perf import perf_monitor
+    ai_provider = (ai_provider or DEFAULT_AI).strip().lower()
 
     if ai_provider not in clients:
         error_msg = f"Sir, I don't have {ai_provider} configured. Available AIs: {', '.join(clients.keys())}"
@@ -664,18 +665,19 @@ def _get_ai_response_impl(
 
 def get_ai_response(
     prompt: str,
-    ai_provider: str = DEFAULT_AI,
+    ai_provider: str | None = None,
     include_history: bool = True,
     save_to_history: bool = True,
 ) -> tuple[str, str]:
     """Query the selected AI provider and record total request latency."""
     from .perf import perf_monitor
 
+    selected_provider = (ai_provider or DEFAULT_AI).strip().lower()
     started = time.perf_counter()
     try:
         return _get_ai_response_impl(
             prompt,
-            ai_provider=ai_provider,
+            ai_provider=selected_provider,
             include_history=include_history,
             save_to_history=save_to_history,
         )
@@ -704,17 +706,18 @@ def get_rag_response(
     question: str,
     top_k: int = 5,
     drive_filter: str | None = None,
-    ai_provider: str = DEFAULT_AI,
+    ai_provider: str | None = None,
 ) -> tuple[str, str, list[dict]]:
     """
     Queries the Jarvis RAG system over indexed files on disks C, D, E.
     Returns (summary, full_response, sources).
     """
     from .rag import rag_engine
+    selected_provider = (ai_provider or DEFAULT_AI).strip().lower()
     return rag_engine.ask(
         question=question,
         top_k=top_k,
         drive_filter=drive_filter,
-        ai_provider=ai_provider,
+        ai_provider=selected_provider,
     )
 

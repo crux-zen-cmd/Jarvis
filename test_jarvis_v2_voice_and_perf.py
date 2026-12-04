@@ -699,5 +699,50 @@ class TestJarvisV2RoutingContextAndPerf(unittest.TestCase):
             self.assertTrue(process_command("open document section"))
         open_dir.assert_called_once_with(USER_FOLDERS["documents"])
 
+
+    def test_22_switch_ai_provider_changes_default_provider_used_by_requests(self):
+        from types import SimpleNamespace
+        from engine.brain import get_ai_response, switch_ai_provider
+        from engine.perf import perf_monitor
+
+        requested = []
+
+        def fake_create(**kwargs):
+            requested.append(kwargs)
+            return SimpleNamespace(
+                content=[
+                    SimpleNamespace(
+                        text="Summary: Claude is active sir.\\nFull: The selected provider is Claude."
+                    )
+                ]
+            )
+
+        fake_clients = {
+            "claude": {
+                "client": SimpleNamespace(
+                    messages=SimpleNamespace(create=fake_create)
+                ),
+                "model": "test-claude-model",
+            }
+        }
+        before = perf_monitor.get_metric_stats("ai_claude_api_ms")
+        before_count = before.count if before else 0
+
+        with patch("engine.brain.clients", fake_clients), \
+             patch("engine.brain.DEFAULT_AI", "gemini"):
+            self.assertTrue(switch_ai_provider("claude"))
+            result = get_ai_response(
+                "confirm active AI provider",
+                include_history=False,
+                save_to_history=False,
+            )
+
+        self.assertEqual(result[0], "Claude is active sir.")
+        self.assertEqual(len(requested), 1)
+        self.assertEqual(requested[0]["model"], "test-claude-model")
+        after = perf_monitor.get_metric_stats("ai_claude_api_ms")
+        self.assertIsNotNone(after)
+        self.assertEqual(after.count, before_count + 1)
+
 if __name__ == "__main__":
     unittest.main()
