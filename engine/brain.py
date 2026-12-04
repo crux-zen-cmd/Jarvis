@@ -391,7 +391,7 @@ def get_vision_response(image, prompt: str = "Describe everything visible on thi
     return f"Vision analysis failed sir: {last_err}", f"Error: {last_err}"
 
 
-def get_ai_response(
+def _get_ai_response_impl(
     prompt: str,
     ai_provider: str = DEFAULT_AI,
     include_history: bool = True,
@@ -601,6 +601,27 @@ def get_ai_response(
             f"I encountered an error while processing that sir: {str(e)}",
             f"Error: {str(e)}",
         )
+
+
+def get_ai_response(
+    prompt: str,
+    ai_provider: str = DEFAULT_AI,
+    include_history: bool = True,
+    save_to_history: bool = True,
+) -> tuple[str, str]:
+    """Query the selected AI provider and record total request latency."""
+    from .perf import perf_monitor
+
+    started = time.perf_counter()
+    try:
+        return _get_ai_response_impl(
+            prompt,
+            ai_provider=ai_provider,
+            include_history=include_history,
+            save_to_history=save_to_history,
+        )
+    finally:
+        perf_monitor.record("ai_response_ms", (time.perf_counter() - started) * 1000.0)
 
 
 def switch_ai_provider(provider: str) -> bool:
