@@ -5,6 +5,8 @@ Handles incomplete commands, follow-ups, contact ambiguity, confirmation, and ca
 
 from __future__ import annotations
 import os
+import re
+import time
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Optional
@@ -67,8 +69,20 @@ class ConversationManager:
         self.pending_plan: Optional[ActionPlan] = None
         self.ambiguous_matches: list[str] = []
         self.last_recipient: Optional[str] = None
+        self.default_browser: Optional[str] = None
         self.last_browser: Optional[str] = None
         self.last_search_query: Optional[str] = None
+
+        # Restore the user's explicit browser preference across JARVIS restarts.
+        try:
+            from ..memory import memory
+            preferred = str(memory.facts.get("default_browser", "")).strip().lower()
+            if preferred in {"brave", "chrome", "edge", "firefox"}:
+                self.default_browser = preferred
+                self.last_browser = preferred
+        except Exception:
+            self.default_browser = None
+            self.last_browser = None
 
     def reset(self):
         """Reset conversation state to IDLE."""
@@ -85,6 +99,16 @@ class ConversationManager:
         return clean in self.CANCELLATION_PHRASES or any(clean.startswith(p) for p in ["cancel", "stop", "abort"])
 
     def process_turn(self, user_text: str) -> ConversationResponse:
+        """Process a spoken turn and record end-to-end action-routing latency."""
+        from ..perf import perf_monitor
+
+        started = time.perf_counter()
+        try:
+            return self._process_turn_impl(user_text)
+        finally:
+            perf_monitor.record("routing_ms", (time.perf_counter() - started) * 1000.0)
+
+    def _process_turn_impl(self, user_text: str) -> ConversationResponse:
         """
         Process a single spoken user turn against current conversation state.
         """
@@ -126,14 +150,16 @@ class ConversationManager:
         from ..activity import activity_tracker
 
         activity_tracker.emit("PLAN", f"Parsing intent for: {user_text}", "running")
-        plan = self.planner.plan(
-            user_text,
-            context={
-                "last_recipient": self.last_recipient,
-                "last_browser": self.last_browser,
-                "last_search_query": self.last_search_query,
-            },
-        )
+        from ..perf import perf_monitor
+        with perf_monitor.measure("planning_ms"):
+            plan = self.planner.plan(
+                user_text,
+                context={
+                    "last_recipient": self.last_recipient,
+                    "last_browser": self.last_browser,
+                    "last_search_query": self.last_search_query,
+                },
+            )
         ActionLogger.log_plan(plan)
 
         if plan.intent == "open_application" and plan.application:
@@ -320,8 +346,46 @@ class ConversationManager:
             state=self.state,
         )
 
+    def _reparse_compound_message_followup(self, raw_text: str) -> Optional[ConversationResponse]:
+        """Re-parse a complete send-message command spoken during a follow-up."""
+        candidate = self.planner.plan(
+            raw_text,
+            context={
+                "last_recipient": self.last_recipient,
+                "last_browser": self.last_browser,
+                "last_search_query": self.last_search_query,
+            },
+        )
+        if candidate.intent == "send_message" and candidate.recipient and candidate.message:
+            self.pending_plan = candidate
+            self.last_recipient = candidate.recipient
+            return self._check_contact_and_proceed(candidate)
+
+        normalized = " ".join(raw_text.lower().strip().rstrip(".?!").split())
+        full_command_prefixes = (
+            "send message to ",
+            "send a message to ",
+            "send whatsapp message to ",
+            "send a whatsapp message to ",
+        )
+        if normalized.startswith(full_command_prefixes):
+            return ConversationResponse(
+                spoken_text=(
+                    "I heard a complete message request, but couldn't separate the contact "
+                    "from the message. Please say: send message to the contact saying the message."
+                ),
+                status_text="Awaiting Message Details...",
+                plan=self.pending_plan,
+                state=self.state,
+            )
+        return None
+
     def _handle_recipient_followup(self, recipient_text: str) -> ConversationResponse:
         """User answered 'Who do you want to message sir?'."""
+        reparsed = self._reparse_compound_message_followup(recipient_text)
+        if reparsed is not None:
+            return reparsed
+
         if not self.pending_plan:
             self.reset()
             return self._handle_new_command(recipient_text)
@@ -373,6 +437,10 @@ class ConversationManager:
 
     def _handle_message_followup(self, message_text: str) -> ConversationResponse:
         """User answered 'What should I tell Rahul?' or email body prompt."""
+        reparsed = self._reparse_compound_message_followup(message_text)
+        if reparsed is not None:
+            return reparsed
+
         if not self.pending_plan:
             self.reset()
             return self._handle_new_command(message_text)
@@ -549,8 +617,12 @@ class ConversationManager:
             )
 
         plan = self.pending_plan
+        # High-risk actions require a standalone affirmative, not a long sentence
+        # that merely contains words such as "okay" or "send it".
+        normalized_confirmation = re.sub(r"[^a-z0-9']+", " ", clean.lower())
+        normalized_confirmation = " ".join(normalized_confirmation.split())
 
-        if any(w in clean for w in self.CONFIRMATION_POSITIVE):
+        if normalized_confirmation in self.CONFIRMATION_POSITIVE:
             recipient = plan.recipient or "someone"
             platform = plan.platform or "whatsapp"
             dry_run = getattr(self.config, "dry_run", False)
@@ -643,7 +715,7 @@ class ConversationManager:
                     is_complete=False,
                 )
 
-        elif any(w in clean for w in self.CONFIRMATION_NEGATIVE):
+        elif normalized_confirmation in self.CONFIRMATION_NEGATIVE:
             self.reset()
             return ConversationResponse(
                 spoken_text="Cancelled. I won't send it sir.",
@@ -655,7 +727,7 @@ class ConversationManager:
 
         # Neither yes nor no
         return ConversationResponse(
-            spoken_text="Please say 'Yes' to send or 'Cancel' to abort.",
+            spoken_text="For safety, reply only 'Yes' to confirm or 'Cancel' to abort.",
             status_text="Awaiting Confirmation...",
             plan=plan,
             state=self.state,
@@ -666,7 +738,9 @@ class ConversationManager:
         Executes steps in the plan according to safety constraints.
         """
         from ..activity import activity_tracker
+        from ..perf import perf_monitor
 
+        execution_started = time.perf_counter()
         total = len(plan.steps)
         for idx, step in enumerate(plan.steps, 1):
             tool = self.registry.get(step.tool_name)
@@ -682,7 +756,14 @@ class ConversationManager:
                 if tool.risk_level == RiskLevel.HIGH:
                     kwargs["dry_run"] = getattr(self.config, "dry_run", False)
 
-                result = tool.execute(**kwargs)
+                tool_started = time.perf_counter()
+                try:
+                    result = tool.execute(**kwargs)
+                finally:
+                    tool_elapsed_ms = (time.perf_counter() - tool_started) * 1000.0
+                    perf_monitor.record("tool_execution_ms", tool_elapsed_ms)
+                    if step.tool_name == "open_application":
+                        perf_monitor.record("app_launch_ms", tool_elapsed_ms)
                 step.result = result
                 step.status = "completed" if result.success else "failed"
 
@@ -703,4 +784,5 @@ class ConversationManager:
                 step.result = ActionResult(success=False, error=str(e))
                 activity_tracker.step_error("STEP", f"[{idx}/{total}] Exception: {e}")
 
+        perf_monitor.record("action_execution_ms", (time.perf_counter() - execution_started) * 1000.0)
         return plan

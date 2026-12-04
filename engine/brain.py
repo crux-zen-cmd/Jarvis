@@ -1,5 +1,6 @@
 import os
 import threading
+import time
 from dotenv import load_dotenv
 from .memory import memory
 from .learning import learning_engine
@@ -126,6 +127,23 @@ class _LazyAIClients(dict):
 
 # Lazy client registry
 clients = _LazyAIClients()
+
+
+def _timed_ai_api_call(metric: str, call, *, is_fallback: bool = False):
+    """Run one provider API attempt and record its latency even when it fails."""
+    from .perf import perf_monitor
+
+    started = time.perf_counter()
+    try:
+        return call()
+    except Exception:
+        perf_monitor.increment("ai_api_errors")
+        raise
+    finally:
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        perf_monitor.record(metric, elapsed_ms)
+        if is_fallback:
+            perf_monitor.record("ai_model_fallback_ms", elapsed_ms)
 
 
 def send_whatsapp_message_tool(recipient: str = "", message: str = "") -> str:
@@ -391,9 +409,9 @@ def get_vision_response(image, prompt: str = "Describe everything visible on thi
     return f"Vision analysis failed sir: {last_err}", f"Error: {last_err}"
 
 
-def get_ai_response(
+def _get_ai_response_impl(
     prompt: str,
-    ai_provider: str = DEFAULT_AI,
+    ai_provider: str | None = None,
     include_history: bool = True,
     save_to_history: bool = True,
 ) -> tuple[str, str]:
@@ -401,6 +419,9 @@ def get_ai_response(
     Queries the specified AI for a response with persistent conversation memory.
     Returns a tuple of (short_summary, full_response).
     """
+    from .perf import perf_monitor
+    ai_provider = (ai_provider or DEFAULT_AI).strip().lower()
+
     if ai_provider not in clients:
         error_msg = f"Sir, I don't have {ai_provider} configured. Available AIs: {', '.join(clients.keys())}"
         return error_msg, error_msg
@@ -410,6 +431,7 @@ def get_ai_response(
     model = client_config["model"]
 
     # Construct system instruction with remembered profile facts
+    context_started = time.perf_counter()
     system_instruction = (
         "You are Jarvis, an advanced local AI PC assistant running directly on Yash's Windows computer.\n"
         "You have FULL system and desktop access already configured via config/desktop_access.json and built-in integration tools:\n"
@@ -452,6 +474,9 @@ def get_ai_response(
         "Summary: [1 sentence summary]\n"
         "Full: [detailed answer]\n\n"
     )
+    perf_monitor.record(
+        "ai_context_build_ms", (time.perf_counter() - context_started) * 1000.0
+    )
 
     try:
         if ai_provider == "gemini":
@@ -473,6 +498,9 @@ def get_ai_response(
             contents_to_try.append(fallback_prompt)
 
             for m in models_to_try:
+                is_model_fallback = m != model
+                if is_model_fallback:
+                    perf_monitor.increment("ai_model_fallbacks")
                 for c in contents_to_try:
                     try:
                         if isinstance(c, list):
@@ -484,15 +512,23 @@ def get_ai_response(
                                 )
                             except Exception:
                                 cfg = {"system_instruction": system_instruction}
-                            response = client.models.generate_content(
-                                model=m,
-                                contents=c,
-                                config=cfg,
+                            response = _timed_ai_api_call(
+                                "ai_gemini_api_ms",
+                                lambda: client.models.generate_content(
+                                    model=m,
+                                    contents=c,
+                                    config=cfg,
+                                ),
+                                is_fallback=is_model_fallback,
                             )
                         else:
-                            response = client.models.generate_content(
-                                model=m,
-                                contents=c,
+                            response = _timed_ai_api_call(
+                                "ai_gemini_api_ms",
+                                lambda: client.models.generate_content(
+                                    model=m,
+                                    contents=c,
+                                ),
+                                is_fallback=is_model_fallback,
                             )
                         if response and response.text:
                             break
@@ -500,10 +536,14 @@ def get_ai_response(
                         # Retry once without tools if model/mock rejects function calling
                         if isinstance(c, list):
                             try:
-                                response = client.models.generate_content(
-                                    model=m,
-                                    contents=c,
-                                    config={"system_instruction": system_instruction},
+                                response = _timed_ai_api_call(
+                                    "ai_gemini_api_ms",
+                                    lambda: client.models.generate_content(
+                                        model=m,
+                                        contents=c,
+                                        config={"system_instruction": system_instruction},
+                                    ),
+                                    is_fallback=is_model_fallback,
                                 )
                                 if response and response.text:
                                     break
@@ -531,9 +571,12 @@ def get_ai_response(
                     {"role": "system", "content": system_instruction},
                     {"role": "user", "content": prompt},
                 ]
-            response = client.chat.completions.create(
-                model=model,
-                messages=messages,
+            response = _timed_ai_api_call(
+                "ai_chatgpt_api_ms",
+                lambda: client.chat.completions.create(
+                    model=model,
+                    messages=messages,
+                ),
             )
             text = response.choices[0].message.content
 
@@ -542,11 +585,14 @@ def get_ai_response(
                 messages = memory.get_claude_messages(current_prompt=prompt, limit=10)
             else:
                 messages = [{"role": "user", "content": prompt}]
-            response = client.messages.create(
-                model=model,
-                max_tokens=1024,
-                system=system_instruction,
-                messages=messages,
+            response = _timed_ai_api_call(
+                "ai_claude_api_ms",
+                lambda: client.messages.create(
+                    model=model,
+                    max_tokens=1024,
+                    system=system_instruction,
+                    messages=messages,
+                ),
             )
             text = response.content[0].text
 
@@ -563,10 +609,18 @@ def get_ai_response(
                     {"role": "user", "content": prompt},
                 ]
             try:
-                text = client.chat_completion(messages=messages, model=model)
+                text = _timed_ai_api_call(
+                    "ai_sarvam_api_ms",
+                    lambda: client.chat_completion(messages=messages, model=model),
+                )
             except Exception:
+                perf_monitor.increment("ai_model_fallbacks")
                 fb_model = client_config.get("fallback_model", "sarvam-105b")
-                text = client.chat_completion(messages=messages, model=fb_model)
+                text = _timed_ai_api_call(
+                    "ai_sarvam_api_ms",
+                    lambda: client.chat_completion(messages=messages, model=fb_model),
+                    is_fallback=True,
+                )
 
         summary = "I've processed your request sir."
         full_response = text
@@ -584,6 +638,7 @@ def get_ai_response(
 
         # Persist conversation turn
         if save_to_history:
+            memory_save_started = time.perf_counter()
             try:
                 memory.add_turn(
                     user_message=prompt,
@@ -593,6 +648,11 @@ def get_ai_response(
                 )
             except Exception as e:
                 print(f"[Jarvis-Memory] Warning: Could not record turn: {e}")
+            finally:
+                perf_monitor.record(
+                    "ai_memory_save_ms",
+                    (time.perf_counter() - memory_save_started) * 1000.0,
+                )
 
         return summary, full_response
 
@@ -601,6 +661,28 @@ def get_ai_response(
             f"I encountered an error while processing that sir: {str(e)}",
             f"Error: {str(e)}",
         )
+
+
+def get_ai_response(
+    prompt: str,
+    ai_provider: str | None = None,
+    include_history: bool = True,
+    save_to_history: bool = True,
+) -> tuple[str, str]:
+    """Query the selected AI provider and record total request latency."""
+    from .perf import perf_monitor
+
+    selected_provider = (ai_provider or DEFAULT_AI).strip().lower()
+    started = time.perf_counter()
+    try:
+        return _get_ai_response_impl(
+            prompt,
+            ai_provider=selected_provider,
+            include_history=include_history,
+            save_to_history=save_to_history,
+        )
+    finally:
+        perf_monitor.record("ai_provider_ms", (time.perf_counter() - started) * 1000.0)
 
 
 def switch_ai_provider(provider: str) -> bool:
@@ -624,17 +706,18 @@ def get_rag_response(
     question: str,
     top_k: int = 5,
     drive_filter: str | None = None,
-    ai_provider: str = DEFAULT_AI,
+    ai_provider: str | None = None,
 ) -> tuple[str, str, list[dict]]:
     """
     Queries the Jarvis RAG system over indexed files on disks C, D, E.
     Returns (summary, full_response, sources).
     """
     from .rag import rag_engine
+    selected_provider = (ai_provider or DEFAULT_AI).strip().lower()
     return rag_engine.ask(
         question=question,
         top_k=top_k,
         drive_filter=drive_filter,
-        ai_provider=ai_provider,
+        ai_provider=selected_provider,
     )
 

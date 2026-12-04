@@ -389,13 +389,13 @@ class ConversationMemory:
 
     # ── Facts & Long-Term Memory ──────────────────────────────────────────────
 
-    def remember_fact(self, key: str, value: str) -> None:
-        """Store a structured fact about the user (e.g. key='name', value='Alex')."""
+    def remember_fact(self, key: str, value: str) -> bool:
+        """Store a structured fact and report whether it was persisted to disk."""
         clean_key = key.strip().lower().replace(" ", "_")
         clean_val = value.strip()
         with self._lock:
             self.facts[clean_key] = clean_val
-        self.save()
+        return self.save()
 
     def remember_note(self, note: str) -> None:
         """Store an arbitrary natural language fact or preference."""

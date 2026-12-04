@@ -68,6 +68,42 @@ def _record_turn(user_cmd: str, reply: str, provider: str = "system") -> None:
     except Exception:
         pass
 
+
+_BROWSER_NAMES = (
+    "google chrome", "microsoft edge", "brave", "chrome", "edge", "firefox",
+)
+_BROWSER_CANONICAL = {
+    "google chrome": "chrome",
+    "microsoft edge": "edge",
+    "brave": "brave",
+    "chrome": "chrome",
+    "edge": "edge",
+    "firefox": "firefox",
+}
+
+
+def _parse_default_browser_command(command: str):
+    """Return ('set', browser), ('query', None), or None for explicit browser preferences."""
+    clean = (command or "").strip().lower().rstrip(".?!")
+    browser_alt = "|".join(re.escape(name) for name in _BROWSER_NAMES)
+    patterns = (
+        rf"(?:set|change|use)\s+(?:the\s+)?default browser\s+(?:to|as|be)\s+({browser_alt})(?: browser)?",
+        rf"(?:make|set)\s+({browser_alt})(?: browser)?\s+(?:my|the)\s+default browser",
+        rf"use\s+({browser_alt})(?: browser)?\s+as\s+(?:my\s+)?default browser",
+        rf"set\s+({browser_alt})(?: browser)?\s+as\s+(?:my\s+)?default browser",
+    )
+    for pattern in patterns:
+        match = re.fullmatch(pattern, clean)
+        if match:
+            return "set", _BROWSER_CANONICAL[match.group(1)]
+
+    if re.fullmatch(
+        r"(?:what(?:'s| is)|which is)\s+(?:my\s+)?default browser", clean
+    ):
+        return "query", None
+    return None
+
+
 # Conversation Manager for multi-turn computer automation
 conversation_manager = ConversationManager()
 _gui_instance = None
@@ -272,12 +308,12 @@ def _process_command_impl(command: str, t_start: float) -> bool:
         stt = snap["metrics"].get("stt_ms")
         tot = snap["metrics"].get("total_command_ms")
         res = snap["resources"]
-        parts = [f"RAM {res['ram_mb']:.0f} megabytes, CPU {res['cpu_percent']:.0f} percent"]
+        parts = [f"RAM {res['ram_mb']:.0f} MB", f"CPU {res['cpu_percent']:.0f} percent"]
         if stt:
-            parts.append(f"median STT {stt['p50_ms']:.0f} milliseconds")
+            parts.append(f"STT {stt['p50_ms']:.0f} ms")
         if tot:
-            parts.append(f"median command {tot['p50_ms']:.0f} milliseconds")
-        spoken = "Performance summary sir: " + ", ".join(parts) + "."
+            parts.append(f"command {tot['p50_ms']:.0f} ms")
+        spoken = "Performance summary: " + ", ".join(parts) + "."
         _fast_speak(spoken)
         _record_turn(command, spoken, provider="system")
         return True
@@ -290,6 +326,73 @@ def _process_command_impl(command: str, t_start: float) -> bool:
     cmd = re.sub(r"\b(?:whatsa+p+|watsa+p+|what's\s*app|whats\s*app|whatapp)\b", "whatsapp", cmd)
     cmd = re.sub(r"\b(?:msg|msgs|mesg|mssg)\b", "message", cmd)
     cmd = re.sub(r"\bsending\s+(?:a\s+)?message\b", "send message", cmd)
+    # Common folder nouns misheard by STT; normalize only in the command layer.
+    cmd = re.sub(r"\bdownloaders\b", "downloads", cmd)
+    cmd = re.sub(r"\bfile explorers\b", "file explorer", cmd)
+    cmd = re.sub(r"\bdocument sections?\b", "documents", cmd)
+
+    # Explicit browser preferences are settings, not open-ended AI questions.
+    browser_intent = _parse_default_browser_command(cmd)
+    if browser_intent:
+        action, requested_browser = browser_intent
+        if action == "set":
+            if memory.remember_fact("default_browser", requested_browser):
+                conversation_manager.default_browser = requested_browser
+                conversation_manager.last_browser = requested_browser
+                msg = (
+                    f"Saved {requested_browser.title()} as your default browser sir. "
+                    "General web searches will use it."
+                )
+            else:
+                msg = "I couldn't save your browser preference to memory sir."
+        else:
+            current_browser = (
+                memory.facts.get("default_browser")
+                or conversation_manager.default_browser
+                or "chrome"
+            )
+            msg = f"Your saved default browser is {current_browser.title()} sir."
+        _fast_speak(msg)
+        _record_turn(command, msg, provider="system")
+        return True
+
+    # Explicit provider changes must be handled before the broad AI fallback.
+    provider_match = re.fullmatch(
+        r"(?:switch\s+ai\s+to|switch\s+to|use)\s+(?:the\s+)?"
+        r"(claude|chatgpt|gemini|sarvam)(?:\s+ai)?",
+        cmd.rstrip(".?!"),
+    )
+    if provider_match:
+        ai_name = provider_match.group(1)
+        if switch_ai_provider(ai_name):
+            msg = f"Switched to {ai_name.title()} sir."
+        else:
+            msg = f"Sorry sir, {ai_name.title()} is not available."
+        _fast_speak(msg)
+        _record_turn(command, msg, provider="system")
+        return True
+
+    # A bare "WhatsApp" command opens the application; it does not start a message.
+    if cmd.rstrip(".?!") == "whatsapp":
+        resolved = local_app_index.resolve_app("whatsapp")
+        if resolved and local_app_index.launch_target(resolved[1]):
+            msg = "Opening WhatsApp, sir."
+        else:
+            msg = "I couldn't locate WhatsApp on this computer, sir."
+        _fast_speak(msg)
+        _record_turn(command, msg, provider="system")
+        return True
+
+    # Deletion is a separate UI action. Never reinterpret a delete/unsend request
+    # as a new outbound message through the AI tool layer.
+    if re.search(r"\b(?:delete|unsend|remove)\b", cmd) and re.search(r"\bmessages?\b", cmd):
+        msg = (
+            "I won't send a new message. Verified WhatsApp message deletion is not "
+            "implemented yet; please use the message options in WhatsApp for now."
+        )
+        _fast_speak(msg)
+        _record_turn(command, msg, provider="system")
+        return True
 
     # ════════════════════════════════════════════════════════════════════════
     # PRIORITY 0: COMPUTER VISION STUDY FOCUS SESSION (Camera Only On-Demand)
@@ -457,7 +560,12 @@ def _process_command_impl(command: str, t_start: float) -> bool:
             _gui_instance.set_status(resp.status_text)
         activity_tracker.finish_task(resp.status_text or resp.spoken_text, success=True)
         _record_turn(command, resp.spoken_text, provider="action_engine")
-        speak(resp.spoken_text)
+        if resp.state == DialogState.IDLE:
+            _fast_speak(resp.spoken_text)
+        else:
+            # Keep prompts synchronous so follow-up listening starts only after
+            # the user has heard the question or confirmation request.
+            speak(resp.spoken_text)
         return True
 
     # ── 2. Universal Action Engine Routing ────────────────────────────────
@@ -470,7 +578,12 @@ def _process_command_impl(command: str, t_start: float) -> bool:
             _gui_instance.set_status(resp.status_text)
         activity_tracker.finish_task(resp.status_text or resp.spoken_text, success=True)
         _record_turn(command, resp.spoken_text, provider="action_engine")
-        speak(resp.spoken_text)
+        if resp.state == DialogState.IDLE:
+            _fast_speak(resp.spoken_text)
+        else:
+            # Keep prompts synchronous so follow-up listening starts only after
+            # the user has heard the question or confirmation request.
+            speak(resp.spoken_text)
         return True
 
     # ── Pause / Exit / Stop Listening (keeps Jarvis window & wake word alive) ─
@@ -684,6 +797,26 @@ def _process_command_impl(command: str, t_start: float) -> bool:
             _fast_speak(f"Pressed {key}, sir.")
         except Exception as e:
             _fast_speak(f"Could not press {key}: {e}")
+        return True
+
+    if re.fullmatch(
+        r"(?:open|launch)\s+(?:(?:my|the)\s+)?default browser",
+        cmd.rstrip(".?!"),
+    ):
+        browser = (
+            memory.facts.get("default_browser")
+            or conversation_manager.default_browser
+            or "chrome"
+        )
+        resolved = local_app_index.resolve_app(browser)
+        if resolved and local_app_index.launch_target(resolved[1]):
+            conversation_manager.last_browser = browser
+            perf_monitor.increment("local_routed")
+            msg = f"Opening your default browser, {browser.title()}, sir."
+        else:
+            msg = f"I couldn't locate your saved default browser, {browser.title()}, sir."
+        _fast_speak(msg)
+        _record_turn(command, msg, provider="system")
         return True
 
     if cmd.startswith("open ") or cmd.startswith("launch "):
@@ -1812,16 +1945,17 @@ def _process_command_impl(command: str, t_start: float) -> bool:
     activity_tracker.emit("AI", "Querying AI brain + conversation memory...", "running")
     perf_monitor.increment("ai_routed")
     t_ai = time.perf_counter()
-    speak("Thinking...")
+    _fast_speak("Thinking...")
     summary, full_response = get_ai_response(cmd)
-    perf_monitor.record("ai_response_ms", (time.perf_counter() - t_ai) * 1000.0)
+    perf_monitor.record("ai_turn_ms", (time.perf_counter() - t_ai) * 1000.0)
 
     # Print the full response to console/GUI for reading
     print(f"\n[JARVIS DEEP RESPONSE]\n{full_response}\n")
     activity_tracker.finish_task(summary, success=True)
 
-    # Speak the concise summary
-    speak(summary)
+    # Keep the final answer synchronous so the continuous listen loop cannot cut it off.
+    # Short summaries use immediate offline SAPI; longer answers retain neural Edge-TTS.
+    speak(summary, prefer_offline=(len(summary.strip()) <= 85))
     if _gui_instance and hasattr(_gui_instance, "add_history_entry"):
         _gui_instance.add_history_entry("Jarvis", summary)
     return True

@@ -238,6 +238,21 @@ class LocalSpeechEngine:
         except queue.Empty:
             return None
 
+    @staticmethod
+    def _select_confident_match(
+        matches: list[Tuple[str, int, float]],
+        confidence_threshold: float,
+    ) -> Optional[str]:
+        """Return the highest-confidence recognized phrase that passes the grammar gate."""
+        valid = [
+            match for match in matches
+            if match[1] >= 1 and match[2] >= confidence_threshold and match[0]
+        ]
+        if not valid:
+            return None
+        valid.sort(key=lambda match: match[2], reverse=True)
+        return valid[0][0]
+
     def _build_mode_grammar(self, ctx, mode: str, grammar_id: int = 1):
         """Compile wake OR full command grammar cleanly (cached by the STA worker)."""
         if mode == "wake":
@@ -288,7 +303,14 @@ class LocalSpeechEngine:
             import win32com.client
 
             pythoncom.CoInitialize()
-        except Exception:
+        except Exception as exc:
+            # Do not silently hide COM setup failures: the local recognizer is
+            # optional on Windows images without a SAPI recognition engine, and
+            # this diagnostic explains why cloud STT fallback is being selected.
+            print(
+                "[Jarvis-LocalSTT] COM STA initialization unavailable; "
+                f"using cloud STT fallback: {type(exc).__name__}: {exc}"
+            )
             self._available = False
             ready_evt.set()
             return
@@ -382,6 +404,14 @@ class LocalSpeechEngine:
                 deadline = time.perf_counter() + 0.70
                 while not ctx.stream_ended and time.perf_counter() < deadline:
                     pythoncom.PumpWaitingMessages()
+                    # SAPI's OnRecognition callback is the final phrase result.
+                    # Do not spend the remaining stream timeout once a confident
+                    # in-grammar match is already available.
+                    best_text = self._select_confident_match(
+                        ctx.matches, self.confidence_threshold
+                    )
+                    if best_text:
+                        break
                     time.sleep(0.001)
                 pythoncom.PumpWaitingMessages()
 
@@ -390,11 +420,11 @@ class LocalSpeechEngine:
                 except Exception:
                     pass
 
-                if ctx.matches:
-                    valid = [m for m in ctx.matches if m[1] >= 1 and m[2] >= self.confidence_threshold]
-                    if valid:
-                        valid.sort(key=lambda m: m[2], reverse=True)
-                        best_text = valid[0][0]
+                # Re-check after the final message pump in case recognition arrived
+                # exactly as the deadline/stream-end boundary was reached.
+                best_text = self._select_confident_match(
+                    ctx.matches, self.confidence_threshold
+                )
             except Exception:
                 best_text = None
 

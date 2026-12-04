@@ -30,7 +30,6 @@ WAKE_PHRASES: Set[str] = {
     "okay jarvis",
     "hello jarvis",
     "wake up jarvis",
-    "wake up",
     "activate jarvis",
 }
 
@@ -332,21 +331,49 @@ class WakeWordDetector:
     @staticmethod
     def _passes_acoustic_speech_gate(pcm_bytes: bytes) -> bool:
         """
-        Reject dead silence, sub-200ms clicks, or flat electrical hum before invoking recognizer.
+        Reject silence, short transients, steady tones, and broadband noise before SAPI.
+
+        The frame-envelope check is deliberately lightweight: it uses 20 ms RMS
+        windows and avoids FFT/model inference in the always-on wake-word loop.
         """
         if not pcm_bytes or len(pcm_bytes) < 6400:  # < 200ms at 16kHz int16
             return False
+
         arr = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32)
-        if len(arr) == 0:
+        if arr.size < 320:
             return False
+
+        # Remove DC bias before measuring level and zero-crossing rate.
+        arr -= float(np.mean(arr))
         peak = float(np.max(np.abs(arr)))
         rms = float(np.sqrt(np.mean(arr * arr)))
         if peak < 180.0 or rms < 40.0:
             return False
-        # Zero-crossing rate check separates voice formants from DC drift/clicks
+
         signs = arr > 0
-        zcr = float(np.mean(signs[1:] != signs[:-1])) if len(signs) > 1 else 0.0
-        return 0.01 <= zcr <= 0.45
+        zcr = float(np.mean(signs[1:] != signs[:-1])) if arr.size > 1 else 0.0
+        if not 0.01 <= zcr <= 0.45:
+            return False
+
+        # A click may have a high peak but occupies too few 20 ms frames.
+        frame_size = 320  # 20 ms at 16 kHz
+        frame_count = arr.size // frame_size
+        if frame_count < 10:
+            return False
+        framed = arr[: frame_count * frame_size].reshape(frame_count, frame_size)
+        frame_rms = np.sqrt(np.mean(framed * framed, axis=1))
+
+        active_threshold = max(30.0, rms * 0.15)
+        active = frame_rms >= active_threshold
+        active_count = int(np.count_nonzero(active))
+        if active_count < 4 or active_count / frame_count < 0.08:
+            return False
+
+        # Steady hums and pure tones have almost constant energy across active
+        # frames. Spoken syllables naturally vary in their short-time envelope.
+        active_rms = frame_rms[active]
+        envelope_cv = float(np.std(active_rms) / (np.mean(active_rms) + 1e-6))
+        return envelope_cv >= 0.04
 
     def process_pcm_utterance(self, pcm_16k: bytes, sample_rate: int = 16000) -> bool:
         """
@@ -391,15 +418,21 @@ class WakeWordDetector:
         return self._dispatch_if_matched(text)
 
     def _dispatch_if_matched(self, text: str) -> bool:
-        matched = False
+        """Dispatch only when a wake phrase starts the recognized utterance."""
+        import re
+
+        # Normalize punctuation and spacing but preserve apostrophes so a
+        # possessive such as "Jarvis's" cannot accidentally match "jarvis".
+        normalized = re.sub(r"[^\w\s']", " ", str(text or "").casefold())
+        normalized = " ".join(normalized.split())
+
         matched_phrase = ""
         for phrase in sorted(WAKE_PHRASES, key=len, reverse=True):
-            if phrase in text or text.startswith(phrase):
-                matched = True
+            if normalized == phrase or normalized.startswith(phrase + " "):
                 matched_phrase = phrase
                 break
 
-        if not matched:
+        if not matched_phrase:
             perf_monitor.increment("false_wake_activations")
             return False
 
@@ -407,15 +440,12 @@ class WakeWordDetector:
         perf_monitor.increment("wake_detections")
         print(f"\n[Jarvis-WakeWord] Offline wake triggered by: '{text}'")
 
-        trailing_command = ""
-        parts = text.split(matched_phrase, 1)
-        if len(parts) > 1 and parts[1].strip():
-            import re
-            trailing_command = re.sub(
-                r"^(?:please\s+|can\s+you\s+|could\s+you\s+|,\s*)+",
-                "",
-                parts[1].strip(),
-            ).strip()
+        trailing_command = normalized[len(matched_phrase):].strip()
+        trailing_command = re.sub(
+            r"^(?:please\s+|can\s+you\s+|could\s+you\s+)+",
+            "",
+            trailing_command,
+        ).strip()
 
         self.pause()
         if self.on_wake:
