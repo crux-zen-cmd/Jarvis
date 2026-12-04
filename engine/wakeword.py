@@ -395,7 +395,7 @@ class WakeWordDetector:
 
         # Normalize punctuation and spacing but preserve apostrophes so a
         # possessive such as "Jarvis's" cannot accidentally match "jarvis".
-        normalized = re.sub(r"[^\\w\\s']", " ", str(text or "").casefold())
+        normalized = re.sub(r"[^\w\s']", " ", str(text or "").casefold())
         normalized = " ".join(normalized.split())
 
         matched_phrase = ""
@@ -410,11 +410,11 @@ class WakeWordDetector:
 
         self._last_trigger_ts = time.monotonic()
         perf_monitor.increment("wake_detections")
-        print(f"\\n[Jarvis-WakeWord] Offline wake triggered by: '{text}'")
+        print(f"\n[Jarvis-WakeWord] Offline wake triggered by: '{text}'")
 
         trailing_command = normalized[len(matched_phrase):].strip()
         trailing_command = re.sub(
-            r"^(?:please\\s+|can\\s+you\\s+|could\\s+you\\s+)+",
+            r"^(?:please\s+|can\s+you\s+|could\s+you\s+)+",
             "",
             trailing_command,
         ).strip()
