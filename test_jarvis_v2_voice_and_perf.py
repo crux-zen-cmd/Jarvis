@@ -348,5 +348,71 @@ class TestJarvisV2RoutingContextAndPerf(unittest.TestCase):
         self.assertIn("JARVIS 2.0 PERFORMANCE TELEMETRY", pm.format_report())
 
 
+    def test_11_action_pipeline_latency_metrics(self):
+        from types import SimpleNamespace
+        from engine.actions.conversation import ConversationManager, ConversationResponse
+        from engine.actions.types import ActionPlan, ActionStep, ActionResult, RiskLevel
+        from engine.perf import perf_monitor
+
+        def count(metric):
+            stats = perf_monitor.get_metric_stats(metric)
+            return stats.count if stats else 0
+
+        manager = ConversationManager()
+        manager.planner.plan = MagicMock(
+            return_value=ActionPlan(intent="unknown", raw_command="unmatched test command")
+        )
+        planning_before = count("planning_ms")
+        with patch("engine.actions.conversation.ActionLogger.log_plan"), \\
+             patch("engine.activity.activity_tracker.emit"):
+            manager._handle_new_command("unmatched test command")
+        self.assertEqual(count("planning_ms"), planning_before + 1)
+
+        fake_tool = MagicMock()
+        fake_tool.risk_level = RiskLevel.LOW
+        fake_tool.execute.return_value = ActionResult(success=True, output="Opened Chrome", verified=True)
+        manager.registry = SimpleNamespace(get=lambda _name: fake_tool)
+        plan = ActionPlan(
+            intent="open_application",
+            steps=[ActionStep(
+                tool_name="open_application",
+                parameters={"application": "Chrome"},
+                description="Open Chrome",
+            )],
+        )
+        action_before = count("action_execution_ms")
+        tool_before = count("tool_execution_ms")
+        launch_before = count("app_launch_ms")
+        with patch("engine.actions.conversation.ActionLogger.log_step"), \\
+             patch("engine.activity.activity_tracker.emit"), \\
+             patch("engine.activity.activity_tracker.step_done"):
+            manager._execute_safe_steps(plan)
+        self.assertEqual(count("action_execution_ms"), action_before + 1)
+        self.assertEqual(count("tool_execution_ms"), tool_before + 1)
+        self.assertEqual(count("app_launch_ms"), launch_before + 1)
+
+        routing_before = count("routing_ms")
+        response = ConversationResponse(
+            spoken_text="Done sir.",
+            status_text="Completed",
+        )
+        with patch.object(manager, "_process_turn_impl", return_value=response):
+            manager.process_turn("open chrome")
+        self.assertEqual(count("routing_ms"), routing_before + 1)
+
+    def test_12_ai_response_latency_metric(self):
+        from engine.brain import get_ai_response
+        from engine.perf import perf_monitor
+
+        before = perf_monitor.get_metric_stats("ai_response_ms")
+        before_count = before.count if before else 0
+        with patch("engine.brain._get_ai_response_impl", return_value=("Ready sir.", "Ready sir.")):
+            result = get_ai_response("test prompt", ai_provider="gemini")
+        self.assertEqual(result, ("Ready sir.", "Ready sir."))
+        after = perf_monitor.get_metric_stats("ai_response_ms")
+        self.assertIsNotNone(after)
+        self.assertEqual(after.count, before_count + 1)
+
+
 if __name__ == "__main__":
     unittest.main()
