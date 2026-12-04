@@ -85,6 +85,16 @@ class ConversationManager:
         return clean in self.CANCELLATION_PHRASES or any(clean.startswith(p) for p in ["cancel", "stop", "abort"])
 
     def process_turn(self, user_text: str) -> ConversationResponse:
+        """Process a spoken turn and record end-to-end action-routing latency."""
+        from ..perf import perf_monitor
+
+        started = time.perf_counter()
+        try:
+            return self._process_turn_impl(user_text)
+        finally:
+            perf_monitor.record("routing_ms", (time.perf_counter() - started) * 1000.0)
+
+    def _process_turn_impl(self, user_text: str) -> ConversationResponse:
         """
         Process a single spoken user turn against current conversation state.
         """
@@ -126,14 +136,16 @@ class ConversationManager:
         from ..activity import activity_tracker
 
         activity_tracker.emit("PLAN", f"Parsing intent for: {user_text}", "running")
-        plan = self.planner.plan(
-            user_text,
-            context={
-                "last_recipient": self.last_recipient,
-                "last_browser": self.last_browser,
-                "last_search_query": self.last_search_query,
-            },
-        )
+        from ..perf import perf_monitor
+        with perf_monitor.measure("planning_ms"):
+            plan = self.planner.plan(
+                user_text,
+                context={
+                    "last_recipient": self.last_recipient,
+                    "last_browser": self.last_browser,
+                    "last_search_query": self.last_search_query,
+                },
+            )
         ActionLogger.log_plan(plan)
 
         if plan.intent == "open_application" and plan.application:
@@ -666,7 +678,9 @@ class ConversationManager:
         Executes steps in the plan according to safety constraints.
         """
         from ..activity import activity_tracker
+        from ..perf import perf_monitor
 
+        execution_started = time.perf_counter()
         total = len(plan.steps)
         for idx, step in enumerate(plan.steps, 1):
             tool = self.registry.get(step.tool_name)
@@ -682,7 +696,14 @@ class ConversationManager:
                 if tool.risk_level == RiskLevel.HIGH:
                     kwargs["dry_run"] = getattr(self.config, "dry_run", False)
 
-                result = tool.execute(**kwargs)
+                tool_started = time.perf_counter()
+                try:
+                    result = tool.execute(**kwargs)
+                finally:
+                    tool_elapsed_ms = (time.perf_counter() - tool_started) * 1000.0
+                    perf_monitor.record("tool_execution_ms", tool_elapsed_ms)
+                    if step.tool_name == "open_application":
+                        perf_monitor.record("app_launch_ms", tool_elapsed_ms)
                 step.result = result
                 step.status = "completed" if result.success else "failed"
 
@@ -703,4 +724,5 @@ class ConversationManager:
                 step.result = ActionResult(success=False, error=str(e))
                 activity_tracker.step_error("STEP", f"[{idx}/{total}] Exception: {e}")
 
+        perf_monitor.record("action_execution_ms", (time.perf_counter() - execution_started) * 1000.0)
         return plan
