@@ -38,9 +38,15 @@ class TestJarvisV2WakeWordAndMic(unittest.TestCase):
         det._is_running = True
         det._is_paused = False
 
-        # Generate synthetic speech-like 0.4s PCM (16kHz int16) with clean tone (passes ZCR + RMS gate)
+        # Generate a speech-shaped 0.4s signal with changing syllabic energy.
         t = np.linspace(0, 0.4, int(16000 * 0.4), endpoint=False)
-        pcm = (np.sin(2 * np.pi * 440.0 * t) * 4000).astype(np.int16).tobytes()
+        envelope = 0.08 + 0.92 * np.sin(2 * np.pi * 3.0 * t) ** 2
+        voiced = (
+            np.sin(2 * np.pi * 180.0 * t)
+            + 0.55 * np.sin(2 * np.pi * 360.0 * t)
+            + 0.25 * np.sin(2 * np.pi * 720.0 * t)
+        )
+        pcm = (voiced * envelope * 4500).astype(np.int16).tobytes()
 
         with patch("engine.local_stt.local_stt.recognize_wake_word", return_value="hey jarvis open chrome") as mock_local, \
              patch.object(det._recognizer, "recognize_google") as mock_cloud:
@@ -53,7 +59,7 @@ class TestJarvisV2WakeWordAndMic(unittest.TestCase):
         # pause() should have been invoked cleanly on trigger
         self.assertTrue(det._is_paused)
 
-    def test_02_wake_word_rejects_silence_and_noise_clicks(self):
+    def test_02_wake_word_rejects_silence_clicks_and_steady_tones(self):
         from engine.wakeword import WakeWordDetector
 
         det = WakeWordDetector()
@@ -64,6 +70,19 @@ class TestJarvisV2WakeWordAndMic(unittest.TestCase):
         too_short_pcm = b"\xff\x0f" * 500
         self.assertFalse(det.process_pcm_utterance(silent_pcm))
         self.assertFalse(det.process_pcm_utterance(too_short_pcm))
+
+        # A 40 ms burst is long enough to be embedded in a 200 ms buffer,
+        # but it must not pass the multi-frame speech-activity requirement.
+        click_t = np.arange(640) / 16000.0
+        click = np.zeros(4800, dtype=np.int16)
+        click[800:1440] = (np.sin(2 * np.pi * 440.0 * click_t) * 5000).astype(np.int16)
+        self.assertFalse(det.process_pcm_utterance(click.tobytes()))
+
+        # A continuous electrical tone has level and duration, but no changing
+        # short-time energy envelope like a spoken wake phrase.
+        tone_t = np.arange(9600) / 16000.0
+        steady_tone = (np.sin(2 * np.pi * 440.0 * tone_t) * 4000).astype(np.int16)
+        self.assertFalse(det.process_pcm_utterance(steady_tone.tobytes()))
 
     def test_wake_phrase_must_start_utterance_and_supports_punctuation(self):
         from engine.wakeword import WAKE_PHRASES, WakeWordDetector
